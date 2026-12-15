@@ -71,3 +71,41 @@ def test_unknown_nvidia_smi_index_never_borrows_the_torch_index(monkeypatch):
     monkeypatch.setattr(hardware, "get_system_snapshot", lambda: TWO_CARDS)
     monkeypatch.setattr(hardware, "nvml_index_for_cuda", lambda cuda_index: None)
     assert hardware.gpu_device_options()[1]["label"] == "cuda:0 · GeForce RTX 3090 (24 GB)"
+
+
+def test_system_snapshot_probes_once_and_refreshes_in_the_background(monkeypatch):
+    """Requests resolve their device from the snapshot: only the first call may wait for the probes."""
+    import threading
+    import time
+
+    probes: list[str] = []
+    release = threading.Event()
+
+    def probe():
+        probes.append(threading.current_thread().name)
+        if len(probes) > 1:
+            release.wait(5)
+        return {"probe": len(probes)}
+
+    monkeypatch.setattr(hardware, "_probe_system", probe)
+    monkeypatch.setattr(hardware, "_SYSTEM_SNAPSHOT_CACHE", None)
+    monkeypatch.setattr(hardware, "_snapshot_refreshing", False)
+
+    assert hardware.get_system_snapshot() == {"probe": 1}
+    assert hardware.get_system_snapshot() == {"probe": 1}
+    assert len(probes) == 1
+
+    # Expired: callers still get the old snapshot at once, one background thread probes.
+    cached_at, payload = hardware._SYSTEM_SNAPSHOT_CACHE
+    hardware._SYSTEM_SNAPSHOT_CACHE = (cached_at - hardware._SYSTEM_SNAPSHOT_TTL_SECONDS - 1, payload)
+    started = time.perf_counter()
+    assert [hardware.get_system_snapshot() for _ in range(5)] == [{"probe": 1}] * 5
+    assert time.perf_counter() - started < 1
+    deadline = time.time() + 5
+    while len(probes) < 2 and time.time() < deadline:
+        time.sleep(0.01)
+    assert len(probes) == 2 and probes[1] == "g3-embed-hardware-probe"
+    release.set()
+    while hardware._snapshot_refreshing and time.time() < deadline:
+        time.sleep(0.01)
+    assert hardware.get_system_snapshot() == {"probe": 2}

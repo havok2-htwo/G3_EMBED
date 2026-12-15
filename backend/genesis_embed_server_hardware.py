@@ -5,6 +5,7 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,8 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 _SYSTEM_SNAPSHOT_CACHE: tuple[float, dict[str, Any]] | None = None
 _SYSTEM_SNAPSHOT_TTL_SECONDS = 10.0
+_snapshot_lock = threading.Lock()
+_snapshot_refreshing = False
 
 
 @dataclass(frozen=True)
@@ -158,14 +161,7 @@ def detect_torch_devices() -> dict[str, Any]:
     return info
 
 
-def get_system_snapshot() -> dict[str, Any]:
-    global _SYSTEM_SNAPSHOT_CACHE
-    now = time.monotonic()
-    if _SYSTEM_SNAPSHOT_CACHE is not None:
-        cached_at, cached_payload = _SYSTEM_SNAPSHOT_CACHE
-        if now - cached_at <= _SYSTEM_SNAPSHOT_TTL_SECONDS:
-            return cached_payload
-
+def _probe_system() -> dict[str, Any]:
     torch_info = detect_torch_devices()
     openvino_devices = detect_openvino_devices()
     windows_video = detect_windows_video_devices()
@@ -181,7 +177,7 @@ def get_system_snapshot() -> dict[str, Any]:
             *[f"XPU {name}" for name in torch_info.get("xpu_devices", [])],
         ]
     )
-    payload = {
+    return {
         "platform": platform.platform(),
         "machine": platform.machine(),
         "processor": platform.processor(),
@@ -193,8 +189,39 @@ def get_system_snapshot() -> dict[str, Any]:
         "torch": torch_info,
         "detected_accelerator_hardware": accelerator_hardware,
     }
-    _SYSTEM_SNAPSHOT_CACHE = (now, payload)
-    return payload
+
+
+def _refresh_system_snapshot() -> None:
+    global _SYSTEM_SNAPSHOT_CACHE, _snapshot_refreshing
+    try:
+        payload = _probe_system()
+        _SYSTEM_SNAPSHOT_CACHE = (time.monotonic(), payload)
+    finally:
+        _snapshot_refreshing = False
+
+
+def get_system_snapshot() -> dict[str, Any]:
+    """Detected hardware, at most _SYSTEM_SNAPSHOT_TTL_SECONDS old plus one probe.
+
+    Every embedding request resolves its device from this, and the probes start nvidia-smi and (on Windows)
+    two PowerShell queries: 1-2 s. So only the first call waits for them; later calls get the cached snapshot
+    at once, and an expired one is refreshed by a single background thread.
+    """
+    global _SYSTEM_SNAPSHOT_CACHE, _snapshot_refreshing
+    cached = _SYSTEM_SNAPSHOT_CACHE
+    if cached is not None and time.monotonic() - cached[0] <= _SYSTEM_SNAPSHOT_TTL_SECONDS:
+        return cached[1]
+    with _snapshot_lock:
+        cached = _SYSTEM_SNAPSHOT_CACHE
+        if cached is None:
+            # First call: concurrent callers wait here for one probe instead of each starting their own.
+            payload = _probe_system()
+            _SYSTEM_SNAPSHOT_CACHE = (time.monotonic(), payload)
+            return payload
+        if time.monotonic() - cached[0] > _SYSTEM_SNAPSHOT_TTL_SECONDS and not _snapshot_refreshing:
+            _snapshot_refreshing = True
+            threading.Thread(target=_refresh_system_snapshot, name="g3-embed-hardware-probe", daemon=True).start()
+        return cached[1]
 
 
 def resolve_gpu_index(setting: Any, device_count: int) -> tuple[int, str | None]:
