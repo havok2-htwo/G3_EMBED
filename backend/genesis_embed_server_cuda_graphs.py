@@ -1,6 +1,6 @@
-"""CUDA graphs for short EmbeddingGemma 2 text passes.
+"""CUDA graphs for EmbeddingGemma 2 text passes.
 
-Short texts are launch-bound: a compiled forward of one 20-token query spends ~1.6 ms on the GPU but ~28 ms
+Text passes are launch-bound: a compiled forward of one 20-token query spends ~1.6 ms on the GPU but ~28 ms
 on the CPU launching ~400 Triton kernels and ~220 matmuls (RTX 4090, Windows/WDDM). Replaying a captured
 CUDA graph removes that CPU cost.
 
@@ -17,6 +17,10 @@ the text model accepts and which keeps the data-dependent "is the mask all ones"
   models running on other threads are not affected). Missing buckets, media, other kwargs, longer
   sequences or a failed capture run the original forward.
 - A VRAM budget stops capturing further buckets when exceeded.
+- A pass with more rows than one graph holds is replayed in row chunks (``row_plan``) while its texts are at
+  most SPLIT_MAX_TOKENS long: eager never ran such a pass under ~58 ms (RTX 4090, compile off), whatever its
+  size, and often took 115-135 ms; a 4096-token replay takes ~25 ms. Longer texts only use a graph when the
+  whole pass fits one.
 """
 from __future__ import annotations
 
@@ -24,12 +28,19 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-# Token buckets up to the sliding window (512): within it the sliding mask equals the full mask.
-SEQ_BUCKETS: tuple[int, ...] = (16, 32, 64, 128, 256, 512)
+# Token buckets. Up to the sliding window (512) the sliding mask equals the full mask; _masks builds both for
+# every length, so longer buckets match eager too (13 buckets instead of 6: +46 MB VRAM, +4 s capture).
+SEQ_BUCKETS: tuple[int, ...] = (16, 32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)
 ROW_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
 # Most padded tokens a graph may cover; larger passes are compute-bound and run eager.
 MAX_GRAPH_TOKENS = 4096
 DEFAULT_MEMORY_BUDGET_MB = 1024
+# Passes of texts up to this many (bucketed) tokens are split over several replays. Above it a pass is
+# compute-bound: one eager pass of several long rows is not slower than one replay per row.
+SPLIT_MAX_TOKENS = 1024
+# Replay cost model for row_plan (ms, RTX 4090): fixed part plus padded tokens. Only the ratio matters.
+REPLAY_FIXED_MS = 4.5
+REPLAY_MS_PER_TOKEN = 0.0049
 
 _TEXT_KWARGS = frozenset({"input_ids", "attention_mask", "return_dict"})
 
@@ -39,6 +50,28 @@ def bucket_for(value: int, buckets: Sequence[int]) -> int | None:
         if value <= bucket:
             return bucket
     return None
+
+
+def row_plan(rows: int, tokens: int, row_buckets: Sequence[int]) -> list[int] | None:
+    """Row buckets (of one token bucket) to replay for a pass of `rows` rows, cheapest total first-fit.
+
+    One bucket when the pass fits it without much padding, else several: 17 rows of 128 tokens run as 16 + 1
+    (19 ms) instead of 32 (23 ms), 64 rows as 32 + 32. None when no bucket exists.
+    """
+    buckets = sorted(set(int(bucket) for bucket in row_buckets))
+    if rows <= 0 or not buckets:
+        return None
+    cost = {bucket: REPLAY_FIXED_MS + REPLAY_MS_PER_TOKEN * bucket * tokens for bucket in buckets}
+    best: list[tuple[float, int]] = [(0.0, 0)]  # per row count: (cost, first bucket)
+    for count in range(1, rows + 1):
+        best.append(min((cost[bucket] + best[max(0, count - bucket)][0], bucket) for bucket in buckets))
+    plan: list[int] = []
+    remaining = rows
+    while remaining > 0:
+        bucket = best[remaining][1]
+        plan.append(bucket)
+        remaining -= bucket
+    return sorted(plan, reverse=True)
 
 
 def graph_buckets(max_tokens: int = MAX_GRAPH_TOKENS) -> list[tuple[int, int]]:
@@ -115,6 +148,7 @@ class TextGraphRunner:
         self._ids = torch.full((self.max_tokens,), self.pad_token_id, dtype=torch.long, device=self.device)
         self._mask = torch.zeros((self.max_tokens,), dtype=torch.long, device=self.device)
         self._out: Any = None  # allocated on first capture (hidden size from the model output)
+        self._plans: dict[tuple[int, int], list[int] | None] = {}
 
     # --- capture -------------------------------------------------------------------------------------------
 
@@ -200,6 +234,7 @@ class TextGraphRunner:
                 self._stream.synchronize()
                 self.graphs[(rows, tokens)] = graph
                 self.memory_bytes = self._graph_memory(reserved_before)
+        self._plans.clear()
         torch.cuda.synchronize(self.device)
         self.capture_ms = (time.perf_counter() - started) * 1000
 
@@ -225,24 +260,52 @@ class TextGraphRunner:
             return self._fallback(args, kwargs)
         rows, tokens = input_ids.shape
         token_bucket = bucket_for(tokens, SEQ_BUCKETS)
-        row_bucket = bucket_for(rows, ROW_BUCKETS)
-        graph = self.graphs.get((row_bucket, token_bucket)) if token_bucket and row_bucket else None
-        if graph is None:
+        plan = self._plan(rows, token_bucket) if token_bucket else None
+        if plan is None:
             return self._fallback(args, kwargs)
         with self._lock:
-            ids, mask = self._views(row_bucket, token_bucket)
-            ids.fill_(self.pad_token_id)
-            mask.zero_()
-            # Padded rows attend to one (pad) token so no attention row is fully masked.
-            mask[:, 0] = 1
-            ids[:rows, :tokens].copy_(input_ids)
-            mask[:rows, :tokens].copy_(attention_mask)
-            graph.replay()
-            hidden_size = self._out.numel() // self.max_tokens
-            out = self._out[: row_bucket * token_bucket * hidden_size].view(row_bucket, token_bucket, hidden_size)
-            hidden = out[:rows, :tokens].clone()
-            self.replays += 1
+            if len(plan) == 1:
+                hidden = self._replay(plan[0], token_bucket, input_ids, attention_mask).clone()
+            else:
+                hidden = None
+                start = 0
+                for row_bucket in plan:
+                    end = min(rows, start + row_bucket)
+                    chunk = self._replay(row_bucket, token_bucket, input_ids[start:end], attention_mask[start:end])
+                    if hidden is None:
+                        hidden = torch.empty((rows, tokens, chunk.shape[-1]), dtype=chunk.dtype, device=chunk.device)
+                    hidden[start:end].copy_(chunk)
+                    start = end
+            self.replays += len(plan)
         return self.output_type(last_hidden_state=hidden)
+
+    def _plan(self, rows: int, token_bucket: int) -> list[int] | None:
+        """Row buckets to replay for a (rows, token_bucket) pass, None for the eager forward."""
+        key = (rows, token_bucket)
+        if key not in self._plans:
+            captured = [row_bucket for row_bucket, tokens in self.graphs if tokens == token_bucket]
+            plan = row_plan(rows, token_bucket, captured)
+            if plan is not None and len(plan) > 1 and token_bucket > SPLIT_MAX_TOKENS:
+                plan = None
+            if len(self._plans) > 4096:
+                self._plans.clear()
+            self._plans[key] = plan
+        return self._plans[key]
+
+    def _replay(self, row_bucket: int, token_bucket: int, input_ids: Any, attention_mask: Any) -> Any:
+        """Replay one bucket; a view of the static output buffer (real rows and tokens), valid until the next replay."""
+        rows, tokens = input_ids.shape
+        ids, mask = self._views(row_bucket, token_bucket)
+        ids.fill_(self.pad_token_id)
+        mask.zero_()
+        # Padded rows attend to one (pad) token so no attention row is fully masked.
+        mask[:, 0] = 1
+        ids[:rows, :tokens].copy_(input_ids)
+        mask[:rows, :tokens].copy_(attention_mask)
+        self.graphs[(row_bucket, token_bucket)].replay()
+        hidden_size = self._out.numel() // self.max_tokens
+        out = self._out[: row_bucket * token_bucket * hidden_size].view(row_bucket, token_bucket, hidden_size)
+        return out[:rows, :tokens]
 
     def _fallback(self, args: tuple, kwargs: dict) -> Any:
         self.fallbacks += 1

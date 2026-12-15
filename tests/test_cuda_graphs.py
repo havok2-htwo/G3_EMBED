@@ -36,6 +36,29 @@ def test_graph_buckets_largest_first_and_capped():
     assert len(buckets) == len(set(buckets))
 
 
+def test_long_token_buckets_are_captured_within_the_graph_limit():
+    buckets = cuda_graphs.graph_buckets(4096)
+    assert {(1, 4096), (2, 2048), (4, 1024), (8, 384), (1, 3072)} <= set(buckets)
+    assert (2, 4096) not in buckets and (8, 768) not in buckets
+
+
+def test_row_plan_splits_instead_of_padding_rows():
+    def rows_for(tokens):
+        return [rows for rows in cuda_graphs.ROW_BUCKETS if rows * tokens <= cuda_graphs.MAX_GRAPH_TOKENS]
+
+    assert cuda_graphs.row_plan(1, 16, rows_for(16)) == [1]
+    assert cuda_graphs.row_plan(32, 128, rows_for(128)) == [32]
+    assert cuda_graphs.row_plan(31, 128, rows_for(128)) == [32]  # one padded row is cheaper than five replays
+    assert cuda_graphs.row_plan(17, 128, rows_for(128)) == [16, 1]
+    assert cuda_graphs.row_plan(64, 128, rows_for(128)) == [32, 32]  # more rows than one graph holds
+    assert cuda_graphs.row_plan(128, 64, rows_for(64)) == [64, 64]
+    assert cuda_graphs.row_plan(3, 1024, rows_for(1024)) == [2, 1]
+    for rows in range(1, 200):
+        plan = cuda_graphs.row_plan(rows, 64, rows_for(64))
+        assert sum(plan) >= rows and sum(plan) - rows < plan[-1]  # covers every row, no chunk is all padding
+    assert cuda_graphs.row_plan(4, 64, []) is None and cuda_graphs.row_plan(0, 64, [1, 2]) is None
+
+
 def test_pool_reserved_bytes_counts_only_the_graph_pool_on_its_device():
     segments = [
         {"device": 0, "segment_pool_id": (0, 0), "total_size": 900 << 20},  # ordinary cache (e.g. a compile warmup)
@@ -176,3 +199,30 @@ def test_graphs_match_eager(gemma):
     finally:
         runner.uninstall()
     assert "forward" not in inner.__dict__
+
+
+@gpu_only
+def test_long_buckets_and_chunked_replay_match_eager(gemma):
+    texts = [("Rechnung Vertrag Kunde " * (index % 9 + 1)).strip() for index in range(11)]
+    texts.append("long text " * 400)  # ~800 tokens: the 1024 bucket, beyond the sliding window
+    long_text = ["Lieferung Projekt Analyse Bericht " * 420]  # ~1700 tokens: the 2048 bucket
+    eager = {size: _encode(gemma, texts, size) for size in (1, 5, 12)}
+    eager_long = _encode(gemma, long_text, 1)
+    inner = gemma._first_module().model
+    runner = cuda_graphs.TextGraphRunner(inner)
+    runner.capture([(1, 2048), (2, 1024), (1, 1024), *[(rows, tokens) for tokens in (128, 64, 32, 16) for rows in (4, 1)]])
+    runner.install()
+
+    def cosine(a, b):
+        a = a.astype("float64") / np.linalg.norm(a.astype("float64"), axis=1, keepdims=True)
+        b = b.astype("float64") / np.linalg.norm(b.astype("float64"), axis=1, keepdims=True)
+        return (a * b).sum(axis=1).min()
+
+    try:
+        for size in (1, 5, 12):
+            # size 5: five short rows run as 4 + 1; size 12: twelve rows padded to the long text run as six 2 x 1024.
+            assert cosine(_encode(gemma, texts, size), eager[size]) > 0.9999, size
+        assert cosine(_encode(gemma, long_text, 1), eager_long) > 0.9999
+        assert runner.fallbacks == 0 and runner.replays > 12
+    finally:
+        runner.uninstall()
