@@ -300,7 +300,7 @@ At server start the default model is preloaded in the background when it is alre
 
 `cuda_graphs` (default on; EmbeddingGemma 2 on PyTorch CUDA in bf16/fp16 only, other models ignore it): short text passes replay captured CUDA graphs instead of launching each kernel from Python. A short query is launch-bound on Windows: about 1.8 ms of GPU work but 15-30 ms of CPU time launching kernels.
 
-- Buckets: up to 512 tokens (the sliding window) x 1-128 texts, at most 4096 padded tokens per graph, 38 graphs. Inputs are padded to the next bucket with padded keys masked out; only the real rows and tokens are returned. Longer passes, media and anything else run the normal (compiled) forward.
+- Buckets: 16 to 4096 tokens (13 lengths) x 1-128 texts, at most 4096 padded tokens per graph, 54 graphs. Inputs are padded to the next bucket with padded keys masked out; only the real rows and tokens are returned. A pass with more rows than one graph holds is replayed in row chunks (texts up to 1024 tokens; 64 rows of 128 tokens = 2 x 32). Passes of several texts above 1024 tokens that do not fit one graph, media and anything else run the normal (compiled) forward.
 - Captured once at model load (largest bucket first, one shared memory pool, about 650 MB on an RTX 5090, budget 1 GB; a compile warmup's cache is released first). The reported `memory_mb` is the pool's own reserved size (after a compile warmup it used to read 0 MB). With `compile_mode=full` the capture adds about 1.5-2.5 minutes to the load (the graph input path is compiled once more); without compile it takes about 9 s. A failed capture logs a line and the model runs without graphs.
 - Outputs match the normal forward up to bf16 padding noise (cosine >= 0.9999).
 

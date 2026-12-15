@@ -315,6 +315,8 @@ Request:
 }
 ```
 
+`encoding_format: "base64"` (what the OpenAI SDKs send by default) returns each `embedding` as a base64 string of little-endian float32 values instead of a float list; `"float"` or omitting it returns float lists.
+
 `input_type` and `truncate` work as for `POST /embed` (non-standard extensions; OpenAI clients can send them as extra body fields). Texts over the token limit return the same HTTP 400 `input_too_long` error.
 
 `input` accepts the same media objects as `inputs` on `POST /embed`, with the same limits and errors:
