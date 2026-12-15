@@ -3,12 +3,18 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
 from .genesis_embed_server_globals import batch_history, batch_runtime_state, batch_state_lock
 from .genesis_embed_server_runtime import EncodeResult, RuntimeKey, build_runtime_key
+
+
+# Queued requests one batch may skip (other model or settings, or too big for the room left) before it runs,
+# so a deep queue is not scanned to its end for every batch.
+MAX_DEFERRED_PER_BATCH = 64
 
 
 @dataclass
@@ -27,6 +33,8 @@ class EmbedBatchManager:
     def __init__(self, encoder: Callable[[str, list[str], dict[str, Any]], Awaitable[EncodeResult]]):
         self._encoder = encoder
         self._queue: asyncio.Queue[EmbedBatchRequest] = asyncio.Queue()
+        # Requests a batch skipped, oldest first; the next batch takes them before the queue, so they keep their turn.
+        self._skipped: deque[EmbedBatchRequest] = deque()
         self._worker_task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
 
@@ -64,36 +72,47 @@ class EmbedBatchManager:
         )
         await self._queue.put(request)
         with batch_state_lock:
-            batch_runtime_state["queue_size"] = self._queue.qsize()
+            batch_runtime_state["queue_size"] = self.queue_depth()
         return await future
 
     def queue_depth(self) -> int:
         """Requests waiting for the batch worker (the batch being encoded is not counted)."""
-        return self._queue.qsize()
+        return self._queue.qsize() + len(self._skipped)
 
     def snapshot(self) -> dict[str, Any]:
         with batch_state_lock:
             payload = dict(batch_runtime_state)
             payload["recent_batches"] = list(batch_history)
-            payload["queue_size"] = self._queue.qsize()
+            payload["queue_size"] = self.queue_depth()
         return payload
 
     async def _worker(self) -> None:
         while not self._stopping.is_set():
-            first = await self._queue.get()
+            first = self._skipped.popleft() if self._skipped else await self._queue.get()
+            skipped, self._skipped = self._skipped, deque()
             group = [first]
             deferred: list[EmbedBatchRequest] = []
             max_texts, max_chars, wait_seconds = self._limits()
             current_texts = len(first.texts)
             current_chars = sum(len(text) for text in first.texts)
-            deadline = time.perf_counter() + wait_seconds
+            # The window runs from the request's arrival, not from here: one that already waited behind the
+            # previous batch goes out with whatever is queued instead of waiting batch_wait_time_ms again.
+            deadline = first.enqueued_at + wait_seconds
 
-            while time.perf_counter() < deadline and current_texts < max_texts and current_chars < max_chars:
-                timeout = max(0.0, deadline - time.perf_counter())
-                try:
-                    candidate = await asyncio.wait_for(self._queue.get(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    break
+            while current_texts < max_texts and current_chars < max_chars and len(deferred) < MAX_DEFERRED_PER_BATCH:
+                if skipped:
+                    candidate = skipped.popleft()
+                else:
+                    try:
+                        candidate = self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        timeout = deadline - time.perf_counter()
+                        if timeout <= 0:
+                            break
+                        try:
+                            candidate = await asyncio.wait_for(self._queue.get(), timeout=timeout)
+                        except asyncio.TimeoutError:
+                            break
                 candidate_texts = len(candidate.texts)
                 candidate_chars = sum(len(text) for text in candidate.texts)
                 can_join = (
@@ -109,8 +128,7 @@ class EmbedBatchManager:
                 else:
                     deferred.append(candidate)
 
-            for item in deferred:
-                await self._queue.put(item)
+            self._skipped = deque([*deferred, *skipped])
 
             await self._run_group(group, current_texts, current_chars)
 
@@ -131,7 +149,7 @@ class EmbedBatchManager:
         started = time.perf_counter()
         with batch_state_lock:
             batch_runtime_state.update({
-                "queue_size": self._queue.qsize(),
+                "queue_size": self.queue_depth(),
                 "active_batch_id": batch_id,
                 "active_batch_size": total_texts,
                 "active_batch_chars": total_chars,
@@ -182,7 +200,7 @@ class EmbedBatchManager:
         completed_at = datetime.now(timezone.utc).isoformat()
         with batch_state_lock:
             batch_runtime_state.update({
-                "queue_size": self._queue.qsize(),
+                "queue_size": self.queue_depth(),
                 "active_batch_id": None,
                 "active_batch_size": 0,
                 "active_batch_chars": 0,
