@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import json
 import threading
 from datetime import datetime, timezone
 from typing import Annotated, Any, Callable, List, Union
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -231,6 +233,11 @@ def _prepare_inputs(model_id: str, inputs: list[Any], input_type: str | None) ->
 
 def _text_chars(items: list[Any]) -> int:
     return sum(len(item.text or "") if isinstance(item, (MediaInputData, DecodedMedia)) else len(str(item)) for item in items)
+
+
+def _vector_base64(vector: list[float]) -> str:
+    """OpenAI's encoding_format "base64": the vector as little-endian float32 bytes (the model's own precision)."""
+    return base64.b64encode(np.asarray(vector, dtype="<f4").tobytes()).decode("ascii")
 
 
 def _result_to_response(result: EncodeResult, *, batched: bool) -> dict[str, Any]:
@@ -654,7 +661,8 @@ def create_api(app: FastAPI) -> FastAPI:
         )
         if api_key_id:
             get_auth_store().record_api_key_usage(api_key_id, result.input_count)
-        return _result_to_response(result, batched=batched)
+        # A ready response: response_model would validate and re-encode every float of every vector.
+        return JSONResponse(_result_to_response(result, batched=batched))
 
     @app.get("/v1/models")
     async def v1_models(request: Request):
@@ -690,21 +698,26 @@ def create_api(app: FastAPI) -> FastAPI:
             get_auth_store().record_api_key_usage(api_key_id, result.input_count)
         # Counted tokens when known (validated or media requests), else the old chars/4 approximation.
         prompt_tokens = result.input_tokens if result.input_tokens is not None else max(1, result.input_chars // 4)
-        return {
-            "object": "list",
-            "model": result.model_id,
-            "data": [
-                {
-                    "object": "embedding",
-                    "index": index,
-                    "embedding": vector,
-                }
-                for index, vector in enumerate(result.vectors)
-            ],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "total_tokens": prompt_tokens,
-            },
-        }
+        as_base64 = (payload.encoding_format or "").strip().lower() == "base64"
+        # A ready response: returned as a dict, FastAPI's jsonable_encoder walks every float in Python
+        # (~1 ms per 768-dim vector on the event loop) before the same json.dumps runs.
+        return JSONResponse(
+            {
+                "object": "list",
+                "model": result.model_id,
+                "data": [
+                    {
+                        "object": "embedding",
+                        "index": index,
+                        "embedding": _vector_base64(vector) if as_base64 else vector,
+                    }
+                    for index, vector in enumerate(result.vectors)
+                ],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "total_tokens": prompt_tokens,
+                },
+            }
+        )
 
     return app

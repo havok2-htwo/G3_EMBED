@@ -524,3 +524,29 @@ def test_middleware_caps_other_routes(path, method):
 def test_middleware_ignores_get():
     _, sent, _ = run_middleware(body_messages([b"x" * (8 * 1024 * 1024)]), path="/health", method="GET")
     assert sent[0]["status"] == 200
+
+
+def test_openai_base64_encoding_is_the_float32_vector(client, fake_model):
+    import base64 as b64module
+
+    import numpy as np
+
+    floats = client.post("/v1/embeddings", json={"input": ["one two", "three"]}).json()
+    encoded = client.post("/v1/embeddings", json={"input": ["one two", "three"], "encoding_format": "base64"}).json()
+    assert [item["index"] for item in encoded["data"]] == [0, 1] and encoded["usage"] == floats["usage"]
+    for plain, packed in zip(floats["data"], encoded["data"]):
+        assert isinstance(packed["embedding"], str)
+        decoded = np.frombuffer(b64module.b64decode(packed["embedding"]), dtype="<f4")
+        assert decoded.tolist() == plain["embedding"]
+    # Any other value keeps float lists.
+    other = client.post("/v1/embeddings", json={"input": ["one two"], "encoding_format": "float"}).json()
+    assert other["data"][0]["embedding"] == floats["data"][0]["embedding"]
+
+
+def test_embed_response_keeps_its_fields(client, fake_model):
+    body = client.post("/embed", json={"inputs": ["one two", "three"]}).json()
+    assert set(body) >= {
+        "model_id", "dimension", "vectors", "backend", "device", "device_label", "input_count", "input_chars",
+        "input_tokens", "media", "load_duration_ms", "encode_duration_ms", "total_duration_ms", "texts_per_second",
+    }
+    assert len(body["vectors"]) == 2 and body["input_count"] == 2
