@@ -403,3 +403,28 @@ def test_load_reports_compile_and_releases_the_warmup_cache_before_graph_capture
         assert "not applied" in runtime._model_cache[key]["compile"]["reason"]
     monkeypatch.setattr(runtime, "get_system_snapshot", lambda: {})
     assert runtime.get_runtime_status()["loaded_models"][0]["compile"] == runtime._model_cache[key]["compile"]
+
+
+def test_encode_texts_plans_with_given_token_counts_instead_of_tokenizing(fake_model, settings, monkeypatch):
+    settings(encode_batch_size=2, max_seq_length=8)
+    texts = ["a b c d e f", "a", "a b", "a b c d e f g h i j", "a b c"]
+    counts = [8, 3, 4, 12, 5]
+    expected = [["a b c d e f", "a b c d e f g h i j"], ["a b c", "a b", "a"]]
+    runtime.encode_texts(GEMMA, texts)
+    assert [[item["text"] for item in call["inputs"]] for call in fake_model.calls] == expected
+
+    def no_tokenizer(*args, **kwargs):
+        raise AssertionError("texts were tokenized again although their counts were given")
+
+    fake_model.calls.clear()
+    monkeypatch.setattr(type(fake_model.tokenizer), "__call__", no_tokenizer)
+    result = runtime.encode_texts(GEMMA, texts, None, counts)
+    assert [[item["text"] for item in call["inputs"]] for call in fake_model.calls] == expected
+    assert [row[0] for row in result.vectors] == [float(len(text)) for text in texts]
+
+
+def test_encode_texts_ignores_token_counts_of_the_wrong_length(fake_model, settings):
+    settings(encode_batch_size=2, max_seq_length=8)
+    texts = ["a b c d e f", "a", "a b", "a b c d e f g h i j", "a b c"]
+    runtime.encode_texts(GEMMA, texts, None, [1, 1])
+    assert [len(call["inputs"]) for call in fake_model.calls] == [2, 3]

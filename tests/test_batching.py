@@ -130,3 +130,28 @@ def test_other_model_is_not_merged_and_runs_next(manager_factory):
 
     _run(scenario())
     assert [(call["model"], call["texts"]) for call in calls] == [("m", ["x"]), ("m", ["a", "c"]), ("other", ["b"])]
+
+
+def test_token_counts_of_merged_requests_reach_the_encoder_in_text_order(manager_factory):
+    manager, _ = manager_factory(batch_wait_time_ms=100, batch_max_texts=8)
+    seen: list = []
+
+    async def encoder(model_id, texts, request_settings, token_counts=None):
+        seen.append((list(texts), token_counts))
+        return EncodeResult(
+            model_id=model_id, dimension=1, vectors=[[0.0] for _ in texts], backend="pytorch", device="cpu",
+            device_label="CPU", load_duration_ms=0.0, encode_duration_ms=1.0, total_duration_ms=1.0,
+            texts_per_second=1.0, input_count=len(texts), input_chars=0,
+        )
+
+    manager._encoder = encoder
+
+    async def scenario():
+        await manager.start()
+        await asyncio.gather(manager.enqueue("m", ["a", "b"], {}, [3, 4]), manager.enqueue("m", ["c"], {}, [5]))
+        # One request without counts (a truncating one): the batch is encoded without counts.
+        await asyncio.gather(manager.enqueue("m", ["d"], {}, [6]), manager.enqueue("m", ["e"], {}))
+        await manager.stop()
+
+    _run(scenario())
+    assert seen == [(["a", "b", "c"], [3, 4, 5]), (["d", "e"], None)]

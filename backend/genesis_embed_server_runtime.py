@@ -894,8 +894,12 @@ def _encode_text_rows(
     cache_entry: dict[str, Any],
     texts: list[str],
     max_seq_length: int | None,
+    token_counts: Sequence[int] | None = None,
 ) -> np.ndarray:
     """Normalized embeddings of texts in input order; call with encode_lock held.
+
+    token_counts: untruncated counts of these texts from count_input_tokens (the request's length check), so
+    the pass planning does not tokenize them a second time while the GPU waits.
 
     With encode_token_batching (default) passes are packed by padded tokens (plan_token_batches) instead of a
     fixed encode_batch_size texts, so many short texts share one pass while VRAM stays bounded by the old
@@ -914,10 +918,12 @@ def _encode_text_rows(
                 show_progress_bar=False,
             )
         )
-    with cache_entry["tokenizer_lock"]:
-        token_ids = tokenizer(texts, add_special_tokens=True, truncation=False, verbose=False)["input_ids"]
+    if token_counts is None or len(token_counts) != len(texts):
+        with cache_entry["tokenizer_lock"]:
+            token_ids = tokenizer(texts, add_special_tokens=True, truncation=False, verbose=False)["input_ids"]
+        token_counts = [len(ids) for ids in token_ids]
     limit = int(max_seq_length or 0) or MAX_SEQ_LENGTH_LIMIT
-    lengths = [min(len(ids), limit) for ids in token_ids]
+    lengths = [min(int(count), limit) for count in token_counts]
     rows: list[Any] = [None] * len(texts)
     for batch in plan_token_batches(lengths, _encode_token_budget(model_id, settings, max_seq_length)):
         # batch_size = pass size, so sentence-transformers runs exactly this pass.
@@ -1045,11 +1051,16 @@ def validate_input_lengths(model_id: str, texts: list[str], settings: dict[str, 
 texts_rate = RateWindow(30.0)
 
 
-def encode_texts(model_id: str, texts: list[str], settings: dict[str, Any] | None = None) -> EncodeResult:
+def encode_texts(
+    model_id: str,
+    texts: list[str],
+    settings: dict[str, Any] | None = None,
+    token_counts: Sequence[int] | None = None,
+) -> EncodeResult:
     _begin_activity()
     on_cuda = True  # a failed call may have run passes on CUDA; trim_memory is a no-op without CUDA
     try:
-        result = _encode_texts(model_id, texts, settings)
+        result = _encode_texts(model_id, texts, settings, token_counts)
         on_cuda = result.backend == "pytorch" and result.device.startswith("cuda")
         texts_rate.add(result.input_count)
         return result
@@ -1057,7 +1068,12 @@ def encode_texts(model_id: str, texts: list[str], settings: dict[str, Any] | Non
         _end_activity(on_cuda)
 
 
-def _encode_texts(model_id: str, texts: list[str], settings: dict[str, Any] | None = None) -> EncodeResult:
+def _encode_texts(
+    model_id: str,
+    texts: list[str],
+    settings: dict[str, Any] | None = None,
+    token_counts: Sequence[int] | None = None,
+) -> EncodeResult:
     request_started = time.perf_counter()
     normalized_texts = [str(text or "") for text in texts]
     if not normalized_texts:
@@ -1073,7 +1089,7 @@ def _encode_texts(model_id: str, texts: list[str], settings: dict[str, Any] | No
         encode_started = time.perf_counter()
         try:
             vectors_np = _encode_text_rows(
-                model, runtime_key.model_id, settings_snapshot, cache_entry, normalized_texts, max_seq_length
+                model, runtime_key.model_id, settings_snapshot, cache_entry, normalized_texts, max_seq_length, token_counts
             )
         except Exception as exc:
             if not _is_cuda_oom(exc):

@@ -34,9 +34,10 @@ class RecordingBatchManager:
     def __init__(self):
         self.calls = []
 
-    async def enqueue(self, model_id, texts, settings):
+    async def enqueue(self, model_id, texts, settings, token_counts=None):
         self.calls.append(list(texts))
-        return runtime.encode_texts(model_id, texts, settings)
+        self.token_counts = token_counts
+        return runtime.encode_texts(model_id, texts, settings, token_counts)
 
 
 # --- text inputs are never handed to sentence-transformers as bare strings --------------------------------

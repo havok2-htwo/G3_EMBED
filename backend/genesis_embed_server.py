@@ -27,8 +27,8 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8777
 
 
-async def _encode_async(model_id: str, texts: list[str], settings: dict | None = None):
-    return await asyncio.to_thread(encode_texts, model_id, texts, settings)
+async def _encode_async(model_id: str, texts: list[str], settings: dict | None = None, token_counts: list[int] | None = None):
+    return await asyncio.to_thread(encode_texts, model_id, texts, settings, token_counts)
 
 
 def _preload_default_model(model_id: str, cache_path: str) -> None:

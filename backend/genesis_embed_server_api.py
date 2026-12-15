@@ -323,10 +323,12 @@ async def _embed_texts(
         await asyncio.to_thread(reject_too_long_before_load, model_id, texts, settings)
         counted = await asyncio.to_thread(count_input_tokens, model_id, texts, settings)
         _raise_if_too_long(counted, lambda index: True)
+    # The counts just taken size the forward passes, so the encoder does not tokenize the texts again for that.
+    token_counts = counted.counts if counted is not None and len(counted.counts) == len(texts) else None
     if batched and getattr(request.app.state, "embed_batch_manager", None) is not None:
-        result = await request.app.state.embed_batch_manager.enqueue(model_id, texts, settings)
+        result = await request.app.state.embed_batch_manager.enqueue(model_id, texts, settings, token_counts)
     else:
-        result = await asyncio.to_thread(encode_texts, model_id, texts, settings)
+        result = await asyncio.to_thread(encode_texts, model_id, texts, settings, token_counts)
         batched = False
     if counted is not None:
         result = _with_validation(result, counted.load_duration_ms, sum(counted.counts) if counted.counts else None)

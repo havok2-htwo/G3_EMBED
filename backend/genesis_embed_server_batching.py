@@ -27,10 +27,12 @@ class EmbedBatchRequest:
     enqueued_at: float
     # The request's settings snapshot, so the batch encodes with the token window its texts were validated against.
     settings: dict[str, Any]
+    # Token count per text from the request's length check, None when it was not counted (truncating requests).
+    token_counts: list[int] | None = None
 
 
 class EmbedBatchManager:
-    def __init__(self, encoder: Callable[[str, list[str], dict[str, Any]], Awaitable[EncodeResult]]):
+    def __init__(self, encoder: Callable[..., Awaitable[EncodeResult]]):
         self._encoder = encoder
         self._queue: asyncio.Queue[EmbedBatchRequest] = asyncio.Queue()
         # Requests a batch skipped, oldest first; the next batch takes them before the queue, so they keep their turn.
@@ -57,7 +59,9 @@ class EmbedBatchManager:
             batch_runtime_state["worker_running"] = False
             batch_runtime_state["queue_size"] = 0
 
-    async def enqueue(self, model_id: str, texts: list[str], settings: dict[str, Any]) -> EncodeResult:
+    async def enqueue(
+        self, model_id: str, texts: list[str], settings: dict[str, Any], token_counts: list[int] | None = None
+    ) -> EncodeResult:
         runtime_key, _, _ = build_runtime_key(model_id, settings)
         loop = asyncio.get_running_loop()
         future: asyncio.Future[EncodeResult] = loop.create_future()
@@ -69,6 +73,7 @@ class EmbedBatchManager:
             future=future,
             enqueued_at=time.perf_counter(),
             settings=dict(settings),
+            token_counts=list(token_counts) if token_counts is not None and len(token_counts) == len(texts) else None,
         )
         await self._queue.put(request)
         with batch_state_lock:
@@ -167,7 +172,11 @@ class EmbedBatchManager:
             cursor = next_cursor
 
         try:
-            combined = await self._encoder(group[0].model_id, all_texts, group[0].settings)
+            if all(request.token_counts is not None for request in group):
+                counts = [count for request in group for count in request.token_counts]
+                combined = await self._encoder(group[0].model_id, all_texts, group[0].settings, counts)
+            else:
+                combined = await self._encoder(group[0].model_id, all_texts, group[0].settings)
             for request, start, end in spans:
                 sliced = EncodeResult(
                     model_id=combined.model_id,
