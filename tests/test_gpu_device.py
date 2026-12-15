@@ -109,3 +109,19 @@ def test_system_snapshot_probes_once_and_refreshes_in_the_background(monkeypatch
     while hardware._snapshot_refreshing and time.time() < deadline:
         time.sleep(0.01)
     assert hardware.get_system_snapshot() == {"probe": 2}
+
+
+def test_system_snapshot_survives_a_refresh_thread_that_cannot_start(monkeypatch):
+    monkeypatch.setattr(hardware, "_probe_system", lambda: {"probe": 1})
+    monkeypatch.setattr(hardware, "_SYSTEM_SNAPSHOT_CACHE", None)
+    monkeypatch.setattr(hardware, "_snapshot_refreshing", False)
+    assert hardware.get_system_snapshot() == {"probe": 1}
+    cached_at, payload = hardware._SYSTEM_SNAPSHOT_CACHE
+    hardware._SYSTEM_SNAPSHOT_CACHE = (cached_at - hardware._SYSTEM_SNAPSHOT_TTL_SECONDS - 1, payload)
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(hardware.threading.Thread, "start", no_thread)
+    assert hardware.get_system_snapshot() == {"probe": 1}
+    assert hardware._snapshot_refreshing is False

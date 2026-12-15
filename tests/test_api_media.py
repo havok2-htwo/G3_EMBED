@@ -551,3 +551,16 @@ def test_embed_response_keeps_its_fields(client, fake_model):
         "input_tokens", "media", "load_duration_ms", "encode_duration_ms", "total_duration_ms", "texts_per_second",
     }
     assert len(body["vectors"]) == 2 and body["input_count"] == 2
+
+
+def test_embed_non_finite_values_are_still_null(client, fake_model, monkeypatch):
+    original = fake_model.encode
+
+    def encode(inputs, **kwargs):
+        vectors = original(inputs, **kwargs)
+        vectors[0, 1] = float("nan")
+        return vectors
+
+    monkeypatch.setattr(fake_model, "encode", encode)
+    response = client.post("/embed", json={"inputs": ["one two"]})
+    assert response.status_code == 200 and response.json()["vectors"][0][1] is None

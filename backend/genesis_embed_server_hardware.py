@@ -220,7 +220,10 @@ def get_system_snapshot() -> dict[str, Any]:
             return payload
         if time.monotonic() - cached[0] > _SYSTEM_SNAPSHOT_TTL_SECONDS and not _snapshot_refreshing:
             _snapshot_refreshing = True
-            threading.Thread(target=_refresh_system_snapshot, name="g3-embed-hardware-probe", daemon=True).start()
+            try:
+                threading.Thread(target=_refresh_system_snapshot, name="g3-embed-hardware-probe", daemon=True).start()
+            except RuntimeError:  # no thread available: keep the old snapshot, the next call retries
+                _snapshot_refreshing = False
         return cached[1]
 
 

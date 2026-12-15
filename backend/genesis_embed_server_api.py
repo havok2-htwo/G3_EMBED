@@ -664,7 +664,11 @@ def create_api(app: FastAPI) -> FastAPI:
         if api_key_id:
             get_auth_store().record_api_key_usage(api_key_id, result.input_count)
         # A ready response: response_model would validate and re-encode every float of every vector.
-        return JSONResponse(_result_to_response(result, batched=batched))
+        response = _result_to_response(result, batched=batched)
+        try:
+            return JSONResponse(response)
+        except ValueError:  # a non-finite value: the response model writes it as null, as before
+            return response
 
     @app.get("/v1/models")
     async def v1_models(request: Request):
