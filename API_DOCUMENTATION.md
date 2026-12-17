@@ -321,7 +321,8 @@ HTTP 404
 ```
 
 A served model whose files are not downloaded answers HTTP 503 with code `model_not_ready` in the same shape; requests
-never download. The same applies to `POST /v1/embeddings`, `POST /api/admin/compare` and `POST /api/admin/benchmark`.
+never download. So does a served model whose last load failed less than 60 s ago (the message carries the load error);
+after that a request tries the load again, and saving the admin settings retries it at once. The same applies to `POST /v1/embeddings`, `POST /api/admin/compare` and `POST /api/admin/benchmark`.
 
 ### `GET /v1/models`
 

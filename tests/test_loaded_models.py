@@ -266,6 +266,36 @@ def test_apply_reports_a_failing_model_and_loads_the_others(device_aware_choice,
     assert states[E5]["state"] == "failed" and not states[E5]["loaded"] and states[GEMMA]["loaded"]
 
 
+def test_a_failed_load_is_not_retried_by_every_request(client, device_aware_choice, settings, monkeypatch):
+    settings(loaded_models=[GEMMA, {"id": E5, "gpu_device": "cuda:1"}], default_model=GEMMA)
+    real_load = runtime._load_model
+    attempts = []
+
+    def load(runtime_key, settings_snapshot, choice):
+        if runtime_key.model_id == E5:
+            attempts.append(runtime_key)
+            raise RuntimeError("CUDA out of memory")
+        return real_load(runtime_key, settings_snapshot, choice)
+
+    monkeypatch.setattr(runtime, "_load_model", load)
+    assert runtime.apply_loaded_models()["failed"][E5]
+    for _ in range(3):
+        response = embed(client, E5)
+        assert response.status_code == 503 and response.json()["error"]["code"] == "model_not_ready"
+        assert "failed to load" in response.json()["error"]["message"]
+    assert len(attempts) == 1 and embed(client, GEMMA).status_code == 200
+    # After the pause a request tries again; an admin save retries at once.
+    monkeypatch.setattr(runtime, "FAILED_LOAD_RETRY_SECONDS", 0.0)
+    assert embed(client, E5).status_code == 500 and len(attempts) == 2
+    monkeypatch.setattr(runtime, "FAILED_LOAD_RETRY_SECONDS", 3600.0)
+    runtime.apply_loaded_models()
+    assert len(attempts) == 3
+    # A changed override is a different load: it is tried, not refused.
+    settings(loaded_models=[GEMMA, {"id": E5}], default_model=GEMMA)
+    embed(client, E5)
+    assert len(attempts) == 4 and attempts[-1].device == "cpu"
+
+
 class _CyclicModel:
     """Stands in for a loaded model: the real preprocess patch puts it in a reference cycle, so only gc frees it."""
 

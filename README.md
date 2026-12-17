@@ -51,8 +51,9 @@ the state resident / loading / failed / not downloaded with device and VRAM) or 
 - **Requests:** `model` empty or missing = the default model; a served id (case-insensitive) = that model; anything
   else (another catalog model, any Hugging Face id) = HTTP 404 `model_not_loaded` with the served ids. No request
   ever loads an unconfigured model or downloads anything: loads use local files only, and a served model that is not
-  downloaded answers HTTP 503 `model_not_ready`. A served model that is not resident (idle, failed, still loading)
-  is loaded on demand.
+  downloaded answers HTTP 503 `model_not_ready`. A served model that is not resident (idle, still loading) is
+  loaded on demand. After a failed load, requests for it answer 503 `model_not_ready` with the error for 60 s
+  (`FAILED_LOAD_RETRY_SECONDS`) instead of each retrying the load; saving the settings retries at once.
 - **Listing:** `GET /v1/models` lists exactly the served models, default first, with `default` and `loaded`
   (resident right now). `/health` adds `served_models`; `loaded_models` there stays the resident list.
 - **Per-model overrides** (`MODEL_OVERRIDE_KEYS`): `execution_target`, `gpu_device`, `backend_override`,

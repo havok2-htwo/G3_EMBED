@@ -84,11 +84,12 @@ class ModelNotLoadedError(LookupError):
 
 
 class ModelNotReadyError(RuntimeError):
-    """A configured model whose files are not in the local model cache; requests never download (HTTP 503)."""
+    """A configured model that cannot serve right now: not in the local model cache (requests never download) or
+    its last load failed moments ago (HTTP 503)."""
 
-    def __init__(self, model_id: str):
+    def __init__(self, model_id: str, message: str | None = None):
         self.model_id = model_id
-        super().__init__(f"model '{model_id}' is configured but not downloaded on this server")
+        super().__init__(message or f"model '{model_id}' is configured but not downloaded on this server")
 
 
 class GpuOutOfMemory(RuntimeError):
@@ -116,6 +117,9 @@ _sdpa_gqa_disabled = False
 # model has no entry (it is in _model_cache). Read by the admin page and /v1/models.
 _model_states: dict[str, dict[str, Any]] = {}
 _apply_lock = threading.Lock()
+# After a failed load, requests for that model (same runtime key) get a 503 for this long instead of each trying a
+# full load again under the cache lock. Saving the settings (apply_loaded_models) retries at once.
+FAILED_LOAD_RETRY_SECONDS = 60.0
 
 
 
@@ -765,7 +769,8 @@ def apply_loaded_models() -> dict[str, Any]:
         for model_id in sorted({key.model_id for key in list(_model_cache)} - set(ids)):
             unload_model(model_id)
         for model_id in list(_model_states):
-            if model_id not in ids:
+            # Removed models are forgotten; a failed one is retried now (an admin save is the explicit retry).
+            if model_id not in ids or _model_states[model_id].get("state") == "failed":
                 _model_states.pop(model_id, None)
         result: dict[str, Any] = {"loaded": [], "resident": [], "failed": {}}
         for model_id in ids:
@@ -1036,13 +1041,21 @@ def _load_entry(model_id: str, settings: dict[str, Any] | None):
         if not model_files_ready(runtime_key.model_id, str(settings_snapshot.get("model_cache_path", ""))):
             _model_states[runtime_key.model_id] = {"state": "not_downloaded", "error": None}
             raise ModelNotReadyError(runtime_key.model_id)
+        _refuse_recently_failed_load(runtime_key)
         with _model_cache_lock:
             if runtime_key not in _model_cache:
+                # Another request may have failed this load while this one waited for the lock.
+                _refuse_recently_failed_load(runtime_key)
                 _model_states[runtime_key.model_id] = {"state": "loading", "error": None}
             try:
                 model, load_ms = _load_model(runtime_key, settings_snapshot, choice)
             except Exception as exc:
-                _model_states[runtime_key.model_id] = {"state": "failed", "error": str(exc)[:500]}
+                _model_states[runtime_key.model_id] = {
+                    "state": "failed",
+                    "error": str(exc)[:500],
+                    "runtime_key": runtime_key,
+                    "failed_at": time.monotonic(),
+                }
                 raise
             _model_states.pop(runtime_key.model_id, None)
             cache_entry = _model_cache[runtime_key]
@@ -1052,6 +1065,20 @@ def _load_entry(model_id: str, settings: dict[str, Any] | None):
         int(cache_entry.get("native_max_seq_length") or 0),
     )
     return runtime_key, choice, settings_snapshot, model, load_ms, cache_entry, max_seq_length
+
+
+def _refuse_recently_failed_load(runtime_key: RuntimeKey) -> None:
+    """ModelNotReadyError while the same load failed less than FAILED_LOAD_RETRY_SECONDS ago (no load storm)."""
+    state = _model_states.get(runtime_key.model_id) or {}
+    if state.get("state") != "failed" or state.get("runtime_key") != runtime_key:
+        return
+    remaining = FAILED_LOAD_RETRY_SECONDS - (time.monotonic() - float(state.get("failed_at") or 0.0))
+    if remaining > 0:
+        raise ModelNotReadyError(
+            runtime_key.model_id,
+            f"model '{runtime_key.model_id}' failed to load ({state.get('error')}); "
+            f"next attempt in {remaining:.0f} s or when an admin saves the settings",
+        )
 
 
 def resolve_backend(model_id: str, settings: dict[str, Any] | None = None) -> str:
