@@ -167,6 +167,21 @@ MODEL_SPECS: Dict[str, Dict[str, Any]] = {
 
 MODEL_OPTIONS = [{"label": spec["label"], "value": model_id} for model_id, spec in MODEL_SPECS.items()]
 
+# Settings each loaded_models entry may override (a missing key uses the global value). Everything else (auth,
+# batching queue, media limits, idle trim, cache path, token) is service-wide.
+MODEL_OVERRIDE_KEYS = (
+    "execution_target",
+    "gpu_device",
+    "backend_override",
+    "precision",
+    "quantization",
+    "compile_mode",
+    "cuda_graphs",
+    "warmup_on_load",
+    "max_seq_length",
+    "encode_batch_size",
+)
+
 EXECUTION_TARGET_OPTIONS = [
     {"label": "Auto", "value": "auto"},
     {"label": "NVIDIA RTX / CUDA", "value": "nvidia"},

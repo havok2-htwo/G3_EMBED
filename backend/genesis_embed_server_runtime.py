@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -21,6 +22,8 @@ from .genesis_embed_server_globals import (
     settings_lock,
 )
 from .genesis_embed_server_hardware import RuntimeChoice, get_system_snapshot, resolve_runtime_choice
+from .genesis_embed_server_model_manager import model_files_ready
+from .genesis_embed_server_storage import apply_model_overrides, served_model_ids
 from .genesis_embed_server_media import (
     DecodedMedia,
     MediaLimits,
@@ -71,6 +74,23 @@ class EncodeResult:
     media: dict[str, Any] | None = None
 
 
+class ModelNotLoadedError(LookupError):
+    """The requested model is not one of loaded_models; nothing is loaded for it (HTTP 404 model_not_loaded)."""
+
+    def __init__(self, model_id: str, loaded_models: list[str]):
+        self.model_id = str(model_id)[:200]
+        self.loaded_models = list(loaded_models)
+        super().__init__(f"model '{self.model_id}' is not loaded on this server")
+
+
+class ModelNotReadyError(RuntimeError):
+    """A configured model whose files are not in the local model cache; requests never download (HTTP 503)."""
+
+    def __init__(self, model_id: str):
+        self.model_id = model_id
+        super().__init__(f"model '{model_id}' is configured but not downloaded on this server")
+
+
 class GpuOutOfMemory(RuntimeError):
     """CUDA ran out of memory during a forward pass (the cache has been released)."""
 
@@ -92,6 +112,10 @@ _model_cache_lock = threading.RLock()
 _model_cache: dict[RuntimeKey, dict[str, Any]] = {}
 _last_runtime_error: str | None = None
 _sdpa_gqa_disabled = False
+# Per configured model: the last load outcome {"state": "loading" | "failed" | "not_downloaded", "error"}; a resident
+# model has no entry (it is in _model_cache). Read by the admin page and /v1/models.
+_model_states: dict[str, dict[str, Any]] = {}
+_apply_lock = threading.Lock()
 
 
 
@@ -442,6 +466,7 @@ def _load_model(runtime_key: RuntimeKey, settings: dict[str, Any], choice: Runti
     cached = _model_cache.get(runtime_key)
     if cached is not None:
         return cached["model"], 0.0
+    _require_served(runtime_key.model_id)
 
     _evict_model_variants(runtime_key)
     if _is_cuda_pytorch(choice):
@@ -455,6 +480,8 @@ def _load_model(runtime_key: RuntimeKey, settings: dict[str, Any], choice: Runti
         kwargs: dict[str, Any] = {
             "cache_folder": cache_folder or None,
             "token": _resolve_token(),
+            # Never download while loading: models are downloaded on the admin page only.
+            "local_files_only": True,
         }
         if choice.backend == "openvino":
             kwargs["backend"] = "openvino"
@@ -470,7 +497,9 @@ def _load_model(runtime_key: RuntimeKey, settings: dict[str, Any], choice: Runti
             if model_kwargs:
                 kwargs["model_kwargs"] = model_kwargs
 
+        allocated_before = _cuda_allocated(choice)
         model = SentenceTransformer(runtime_key.model_id, **kwargs)
+        weights_bytes = _cuda_allocated(choice) - allocated_before if allocated_before is not None else None
         # Some tokenizers report a placeholder limit (EmbeddingGemma 2: 1e30); cap it at the spec or global limit.
         spec_limit = int(get_model_spec(runtime_key.model_id).get("max_seq_length") or MAX_SEQ_LENGTH_LIMIT)
         native_max_seq_length = min(int(getattr(model, "max_seq_length", 0) or 0) or spec_limit, spec_limit)
@@ -514,6 +543,8 @@ def _load_model(runtime_key: RuntimeKey, settings: dict[str, Any], choice: Runti
             "cuda_graphs": graph_runner,
             # None when compile_mode is off; else whether dynamo really compiled (see _CompileProbe).
             "compile": compile_status,
+            # CUDA memory the weights took (allocated before/after construction); None off CUDA.
+            "weights_mb": round(weights_bytes / (1024 * 1024), 1) if weights_bytes is not None else None,
         }
         _last_runtime_error = None
         print(
@@ -524,6 +555,19 @@ def _load_model(runtime_key: RuntimeKey, settings: dict[str, Any], choice: Runti
     except Exception as exc:
         _last_runtime_error = str(exc)
         raise
+
+
+def _cuda_allocated(choice: RuntimeChoice) -> int | None:
+    if not _is_cuda_pytorch(choice):
+        return None
+    try:
+        import torch
+
+        if not torch.cuda.is_initialized():  # never initialise CUDA just to measure
+            return None
+        return int(torch.cuda.memory_allocated(torch.device(choice.device)))
+    except Exception:
+        return None
 
 
 def _release_cuda_cache() -> None:
@@ -688,6 +732,101 @@ def _evict_model_variants(runtime_key: RuntimeKey) -> None:
     print(f"[G3_EMBED] Unloaded {len(stale_keys)} previous variant(s) of '{runtime_key.model_id}'", flush=True)
 
 
+def unload_model(model_id: str) -> int:
+    """Unload every variant of model_id and hand its memory back; other models are not touched.
+
+    Waits for a pass that is still running on it (its encode_lock). Returns the number of unloaded variants.
+    """
+    with _model_cache_lock:
+        keys = [key for key in _model_cache if key.model_id == model_id]
+        entries = [_model_cache.pop(key) for key in keys]
+    _model_states.pop(model_id, None)
+    if not entries:
+        return 0
+    for entry in entries:
+        with entry["encode_lock"]:
+            pass
+    del entries
+    # gc + empty_cache only return memory nobody references any more: the other models keep theirs.
+    _release_cuda_cache()
+    print(f"[G3_EMBED] Unloaded '{model_id}' ({len(keys)} variant(s))", flush=True)
+    return len(keys)
+
+
+def apply_loaded_models() -> dict[str, Any]:
+    """Make the resident models match loaded_models: unload models no longer listed, then load (default first,
+    one after another) every listed model that is not resident with its current settings. A model whose
+    overrides changed has a new runtime key and is reloaded (its old variant evicted); unchanged models keep
+    serving. A model that is not downloaded or fails to load is reported, never blocks the others."""
+    with _apply_lock:
+        ids = served_models()
+        for model_id in sorted({key.model_id for key in list(_model_cache)} - set(ids)):
+            unload_model(model_id)
+        for model_id in list(_model_states):
+            if model_id not in ids:
+                _model_states.pop(model_id, None)
+        result: dict[str, Any] = {"loaded": [], "resident": [], "failed": {}}
+        for model_id in ids:
+            try:
+                runtime_key, _, _ = build_runtime_key(model_id)
+                if runtime_key in _model_cache:
+                    result["resident"].append(model_id)
+                    continue
+                encode_texts(model_id, ["warmup"])
+                result["loaded"].append(model_id)
+            except Exception as exc:  # noqa: BLE001 - one model failing must not stop the others
+                result["failed"][model_id] = str(exc)[:500]
+                print(f"[G3_EMBED] Loading '{model_id}' failed: {exc}", file=sys.stderr, flush=True)
+        return result
+
+
+def model_states() -> list[dict[str, Any]]:
+    """Per configured model (default first): resident or not, load state, device, precision and memory."""
+    with settings_lock:
+        default_model = str(current_settings.get("default_model") or "")
+        ids = served_model_ids(current_settings)
+    resident = {key.model_id: (key, value) for key, value in list(_model_cache.items())}
+    states = []
+    for model_id in ids:
+        key_value = resident.get(model_id)
+        state = dict(_model_states.get(model_id) or {})
+        if key_value is not None:
+            key, value = key_value
+            graphs = value.get("cuda_graphs")
+            graph_mb = graphs.status().get("memory_mb") if graphs is not None else None
+            weights_mb = value.get("weights_mb")
+            states.append({
+                "id": model_id,
+                "default": model_id == default_model,
+                "loaded": True,
+                "state": state.get("state") or "resident",
+                "error": state.get("error"),
+                "device": key.device,
+                "backend": key.backend,
+                "precision": key.precision,
+                "quantization": key.quantization,
+                "vram_mb": round((weights_mb or 0) + (graph_mb or 0), 1) if weights_mb is not None else None,
+            })
+        else:
+            states.append({
+                "id": model_id,
+                "default": model_id == default_model,
+                "loaded": False,
+                "state": state.get("state") or "not_loaded",
+                "error": state.get("error"),
+                "device": None,
+                "backend": None,
+                "precision": None,
+                "quantization": None,
+                "vram_mb": None,
+            })
+    return states
+
+
+def resident_model_ids() -> set[str]:
+    return {key.model_id for key in list(_model_cache)}
+
+
 def _effective_max_seq_length(model_id: str, settings: dict[str, Any], native_max_seq_length: int) -> int | None:
     configured = int(settings.get("max_seq_length") or 0) or int(get_model_spec(model_id).get("default_max_seq_length") or 0)
     if configured <= 0:
@@ -704,7 +843,7 @@ def reported_max_seq_length(model_id: str) -> int | None:
     catalog does not know it (the native limit is only known after loading).
     """
     with settings_lock:
-        settings_snapshot = dict(current_settings)
+        settings_snapshot = apply_model_overrides(dict(current_settings), model_id)
     native = 0
     for key, value in list(_model_cache.items()):
         if key.model_id == model_id:
@@ -746,15 +885,43 @@ def plan_token_batches(lengths: Sequence[int], token_budget: int, max_rows: int 
     return batches
 
 
+def served_models() -> list[str]:
+    """The configured model ids (loaded_models), default model first."""
+    with settings_lock:
+        return served_model_ids(current_settings)
+
+
+def resolve_served_model(model_id: str | None) -> str:
+    """The loaded_models id a request's model names: empty -> the default model, else a configured id
+    (case-insensitive). Anything else raises ModelNotLoadedError; nothing is ever loaded for it."""
+    with settings_lock:
+        default_model = str(current_settings.get("default_model") or "") or DEFAULT_MODEL_ID
+        ids = served_model_ids(current_settings) or [default_model]
+    requested = str(model_id or "").strip()
+    if not requested:
+        return default_model if default_model in ids else ids[0]
+    match = next((served for served in ids if served.lower() == requested.lower()), None)
+    if match is None:
+        raise ModelNotLoadedError(requested, ids)
+    return match
+
+
+def _require_served(model_id: str) -> None:
+    """Last check before a model is loaded: only ids in loaded_models are ever loaded."""
+    ids = served_models()
+    if model_id not in ids:
+        raise ModelNotLoadedError(model_id, ids)
+
+
 def build_runtime_key(model_id: str, settings: dict[str, Any] | None = None) -> tuple[RuntimeKey, RuntimeChoice, dict[str, Any]]:
+    """Runtime key of a served model (ModelNotLoadedError for any other id), from the global settings, the given
+    request snapshot and the model's loaded_models overrides (in that order)."""
+    normalized_model_id = resolve_served_model(model_id)
     with settings_lock:
         settings_snapshot = dict(current_settings)
     if settings:
         settings_snapshot.update(settings)
-
-    normalized_model_id = (model_id or settings_snapshot.get("default_model") or "").strip()
-    if not normalized_model_id:
-        normalized_model_id = DEFAULT_MODEL_ID
+    settings_snapshot = apply_model_overrides(settings_snapshot, normalized_model_id)
 
     choice = resolve_runtime_choice(settings_snapshot)
     quantization = str(settings_snapshot.get("quantization") or "none")
@@ -852,9 +1019,27 @@ def _check_cuda_headroom(required_mb: float, device: str) -> None:
 
 def _load_entry(model_id: str, settings: dict[str, Any] | None):
     runtime_key, choice, settings_snapshot = build_runtime_key(model_id, settings)
-    with _model_cache_lock:
-        model, load_ms = _load_model(runtime_key, settings_snapshot, choice)
-        cache_entry = _model_cache[runtime_key]
+    cache_entry = _model_cache.get(runtime_key)
+    if cache_entry is not None:
+        # Resident: no cache lock, so a model being loaded or reloaded never stalls the other loaded models.
+        if _is_cuda_pytorch(choice):
+            _bind_cuda_device(choice.device)
+        model, load_ms = cache_entry["model"], 0.0
+    else:
+        _require_served(runtime_key.model_id)
+        if not model_files_ready(runtime_key.model_id, str(settings_snapshot.get("model_cache_path", ""))):
+            _model_states[runtime_key.model_id] = {"state": "not_downloaded", "error": None}
+            raise ModelNotReadyError(runtime_key.model_id)
+        with _model_cache_lock:
+            if runtime_key not in _model_cache:
+                _model_states[runtime_key.model_id] = {"state": "loading", "error": None}
+            try:
+                model, load_ms = _load_model(runtime_key, settings_snapshot, choice)
+            except Exception as exc:
+                _model_states[runtime_key.model_id] = {"state": "failed", "error": str(exc)[:500]}
+                raise
+            _model_states.pop(runtime_key.model_id, None)
+            cache_entry = _model_cache[runtime_key]
     max_seq_length = _effective_max_seq_length(
         runtime_key.model_id,
         settings_snapshot,
@@ -978,7 +1163,9 @@ _standalone_tokenizer_lock = threading.Lock()
 def _load_standalone_tokenizer(model_id: str, cache_folder: str) -> Any:
     from transformers import AutoTokenizer
 
-    return AutoTokenizer.from_pretrained(model_id, cache_dir=cache_folder or None, token=_resolve_token())
+    return AutoTokenizer.from_pretrained(
+        model_id, cache_dir=cache_folder or None, token=_resolve_token(), local_files_only=True
+    )
 
 
 def _standalone_tokenizer(model_id: str, settings: dict[str, Any]) -> Any:
@@ -1272,6 +1459,8 @@ def get_runtime_status() -> dict[str, Any]:
     choice = resolve_runtime_choice(settings_snapshot)
     return {
         "loaded_models": loaded_models,
+        # Configured models (loaded_models setting) with their load state; loaded_models above = resident now.
+        "model_states": model_states(),
         "last_runtime_error": _last_runtime_error,
         "idle_trim": idle_trim_status(),
         "resolved_runtime": {

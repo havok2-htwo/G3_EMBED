@@ -8,8 +8,15 @@ from backend.genesis_embed_server_globals import get_model_spec
 
 E5_LARGE = "intfloat/multilingual-e5-large"
 GEMMA = "google/embeddinggemma-2"
-CUSTOM = "someone/custom-model"
+# A catalog model without a native window in its spec.
+NO_WINDOW = "BAAI/bge-multilingual-gemma2"
 LONG = "word " * 600  # 602 fake tokens with <bos>/<eos>
+
+
+@pytest.fixture(autouse=True)
+def served(settings):
+    """Every model these tests request is served (loaded_models); none of them is resident yet."""
+    settings(loaded_models=[GEMMA, E5_LARGE, NO_WINDOW])
 
 
 def post(client, inputs, model=E5_LARGE, route="/embed", **extra):
@@ -68,9 +75,9 @@ def test_truncate_skips_the_check(client, fake_model):
 
 
 def test_unknown_window_falls_back_to_loading(client, fake_model, settings):
-    assert not get_model_spec(CUSTOM).get("max_seq_length")
+    assert not get_model_spec(NO_WINDOW).get("max_seq_length")
     settings(max_seq_length=100)
-    response = post(client, [LONG], model=CUSTOM)
+    response = post(client, [LONG], model=NO_WINDOW)
     assert response.status_code == 400 and response.json()["detail"]["max_tokens"] == 100
     assert len(runtime._model_cache) == 1 and fake_model.tokenizer_loads == []
 
@@ -110,7 +117,7 @@ def test_validate_input_lengths_rejects_without_loading(fake_model):
 
 def test_models_endpoint_reports_e5_window_before_loading(client):
     data = {entry["id"]: entry for entry in client.get("/v1/models").json()["data"]}
-    assert data[E5_LARGE]["max_model_len"] == 512
+    assert data[E5_LARGE]["max_model_len"] == 512 and data[E5_LARGE]["loaded"] is False
     assert runtime._model_cache == {}
 
 

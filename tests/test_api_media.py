@@ -206,7 +206,7 @@ def decoded_before_limit_check(*args, **kwargs):
     ],
 )
 def test_rejections_never_call_encoder(client, fake_model, settings, monkeypatch, inputs, overrides, model, status, error, extra):
-    settings(**overrides)
+    settings(loaded_models=[GEMMA, E5], **overrides)
     # Structure, support, count, size and pre-decode budget checks must fail before anything is decoded.
     if not (error == "invalid_media" or extra.get("limit") in DECODED_LIMITS):
         monkeypatch.setattr(api, "decode_inputs", decoded_before_limit_check)
@@ -226,7 +226,8 @@ def test_media_unsupported_on_openvino(client, fake_model, monkeypatch):
     assert fake_model.calls == []
 
 
-def test_reserved_token_not_checked_for_text_only_models(client, fake_model):
+def test_reserved_token_not_checked_for_text_only_models(client, fake_model, settings):
+    settings(loaded_models=[GEMMA, E5])
     assert post(client, ["hello <|image|>"], model=E5).status_code == 200
 
 
@@ -383,6 +384,7 @@ def fake_runtime_status(backend="pytorch"):
 
 def test_health_media_block(client, monkeypatch, settings):
     monkeypatch.setattr(api, "get_runtime_status", fake_runtime_status())
+    monkeypatch.setattr(api, "resolve_backend", lambda model_id, settings=None: "pytorch")
     media = client.get("/health").json()["media"]
     assert media["modalities"] == ["image", "audio", "video"]
     assert media["limits"]["max_video_frames"] == 8 and media["limits"]["max_request_mb"] == 32
@@ -390,10 +392,11 @@ def test_health_media_block(client, monkeypatch, settings):
     settings(video_inputs_enabled=False, max_video_frames=3)
     media = client.get("/health").json()["media"]
     assert media["modalities"] == ["image", "audio"] and media["limits"]["max_video_frames"] == 3
-    monkeypatch.setattr(api, "get_runtime_status", fake_runtime_status("openvino"))
+    # The default model's backend (its loaded_models overrides included) decides.
+    monkeypatch.setattr(api, "resolve_backend", lambda model_id, settings=None: "openvino")
     assert client.get("/health").json()["media"]["modalities"] == []
-    settings(default_model=E5)
-    monkeypatch.setattr(api, "get_runtime_status", fake_runtime_status())
+    monkeypatch.setattr(api, "resolve_backend", lambda model_id, settings=None: "pytorch")
+    settings(loaded_models=[GEMMA, E5], default_model=E5)
     assert client.get("/health").json()["media"]["modalities"] == []
 
 

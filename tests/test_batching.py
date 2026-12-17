@@ -10,6 +10,10 @@ from backend import genesis_embed_server_batching as batching
 from backend.genesis_embed_server_hardware import RuntimeChoice
 from backend.genesis_embed_server_runtime import EncodeResult
 
+# Requests name served models (loaded_models); any other id is refused before it is queued.
+M = "google/embeddinggemma-2"
+OTHER = "intfloat/multilingual-e5-small"
+
 
 @pytest.fixture
 def manager_factory(monkeypatch, settings):
@@ -19,7 +23,7 @@ def manager_factory(monkeypatch, settings):
     monkeypatch.setattr(runtime, "resolve_runtime_choice", lambda settings: choice)
 
     def make(encode_seconds: float = 0.0, **values):
-        settings(**values)
+        settings(loaded_models=[M, OTHER], **values)
         calls: list[dict] = []
 
         async def encoder(model_id, texts, request_settings):
@@ -47,7 +51,7 @@ def test_requests_that_waited_behind_a_batch_run_without_a_second_window(manager
         await manager.start()
         started = time.perf_counter()
         # a+b fill the first batch at once; c and d arrive while it encodes and wait longer than the window.
-        results = await asyncio.gather(*(manager.enqueue("m", [name], {}) for name in ("a", "bb", "ccc", "dddd")))
+        results = await asyncio.gather(*(manager.enqueue(M, [name], {}) for name in ("a", "bb", "ccc", "dddd")))
         elapsed = time.perf_counter() - started
         await manager.stop()
         return results, elapsed
@@ -65,9 +69,9 @@ def test_backlog_is_taken_without_waiting_even_when_the_window_is_over(manager_f
 
     async def scenario():
         await manager.start()
-        first = asyncio.create_task(manager.enqueue("m", ["first"], {}))
+        first = asyncio.create_task(manager.enqueue(M, ["first"], {}))
         await asyncio.sleep(0.06)  # first batch is encoding
-        rest = [asyncio.create_task(manager.enqueue("m", [f"t{index}"], {})) for index in range(5)]
+        rest = [asyncio.create_task(manager.enqueue(M, [f"t{index}"], {})) for index in range(5)]
         await asyncio.gather(first, *rest)
         await manager.stop()
 
@@ -81,9 +85,9 @@ def test_idle_request_still_waits_the_window_for_company(manager_factory):
 
     async def scenario():
         await manager.start()
-        first = asyncio.create_task(manager.enqueue("m", ["a"], {}))
+        first = asyncio.create_task(manager.enqueue(M, ["a"], {}))
         await asyncio.sleep(0.05)
-        second = asyncio.create_task(manager.enqueue("m", ["b"], {}))
+        second = asyncio.create_task(manager.enqueue(M, ["b"], {}))
         await asyncio.gather(first, second)
         await manager.stop()
 
@@ -96,11 +100,11 @@ def test_skipped_request_keeps_its_turn(manager_factory):
 
     async def scenario():
         await manager.start()
-        blocker = asyncio.create_task(manager.enqueue("m", ["x"], {}))
+        blocker = asyncio.create_task(manager.enqueue(M, ["x"], {}))
         await asyncio.sleep(0.01)
         # Queued behind the running batch: small, big (does not fit next to "small" + "s2"), then more small ones.
         tasks = [
-            asyncio.create_task(manager.enqueue("m", texts, {}))
+            asyncio.create_task(manager.enqueue(M, texts, {}))
             for texts in (["s1", "s1"], ["big"] * 3, ["s2"], ["s3"], ["s4"], ["s5"])
         ]
         await asyncio.gather(blocker, *tasks)
@@ -122,14 +126,14 @@ def test_other_model_is_not_merged_and_runs_next(manager_factory):
 
     async def scenario():
         await manager.start()
-        blocker = asyncio.create_task(manager.enqueue("m", ["x"], {}))
+        blocker = asyncio.create_task(manager.enqueue(M, ["x"], {}))
         await asyncio.sleep(0.01)
-        tasks = [asyncio.create_task(manager.enqueue(model, [text], {})) for model, text in (("m", "a"), ("other", "b"), ("m", "c"))]
+        tasks = [asyncio.create_task(manager.enqueue(model, [text], {})) for model, text in ((M, "a"), (OTHER, "b"), (M, "c"))]
         await asyncio.gather(blocker, *tasks)
         await manager.stop()
 
     _run(scenario())
-    assert [(call["model"], call["texts"]) for call in calls] == [("m", ["x"]), ("m", ["a", "c"]), ("other", ["b"])]
+    assert [(call["model"], call["texts"]) for call in calls] == [(M, ["x"]), (M, ["a", "c"]), (OTHER, ["b"])]
 
 
 def test_token_counts_of_merged_requests_reach_the_encoder_in_text_order(manager_factory):
@@ -148,9 +152,9 @@ def test_token_counts_of_merged_requests_reach_the_encoder_in_text_order(manager
 
     async def scenario():
         await manager.start()
-        await asyncio.gather(manager.enqueue("m", ["a", "b"], {}, [3, 4]), manager.enqueue("m", ["c"], {}, [5]))
+        await asyncio.gather(manager.enqueue(M, ["a", "b"], {}, [3, 4]), manager.enqueue(M, ["c"], {}, [5]))
         # One request without counts (a truncating one): the batch is encoded without counts.
-        await asyncio.gather(manager.enqueue("m", ["d"], {}, [6]), manager.enqueue("m", ["e"], {}))
+        await asyncio.gather(manager.enqueue(M, ["d"], {}, [6]), manager.enqueue(M, ["e"], {}))
         await manager.stop()
 
     _run(scenario())

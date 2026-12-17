@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from statistics import mean
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from .genesis_embed_server_api import embed_texts_for_request
+from .genesis_embed_server_api import embed_texts_for_request, register_model_error_handlers
 from .g3_gpu import perf_payload
 from .genesis_embed_server_auth import (
     ALIAS_MAX_LENGTH,
@@ -27,6 +28,7 @@ from .genesis_embed_server_globals import (
     EXECUTION_TARGET_OPTIONS,
     MAX_INPUTS_PER_REQUEST,
     MODEL_OPTIONS,
+    MODEL_OVERRIDE_KEYS,
     PRECISION_OPTIONS,
     QUANTIZATION_OPTIONS,
     TOO_LONG_POLICY_OPTIONS,
@@ -40,7 +42,14 @@ from .genesis_embed_server_globals import (
 from .genesis_embed_server_hardware import get_system_snapshot, gpu_device_options
 from .genesis_embed_server_model_manager import delete_model_cache, list_model_statuses, queue_model_download
 from .genesis_embed_server_presets import delete_user_preset, resolve_presets, save_user_preset
-from .genesis_embed_server_runtime import compare_vectors, encode_texts, get_runtime_status, texts_rate
+from .genesis_embed_server_runtime import (
+    apply_loaded_models,
+    compare_vectors,
+    encode_texts,
+    get_runtime_status,
+    resolve_served_model,
+    texts_rate,
+)
 from .genesis_embed_server_storage import normalize_settings, save_settings
 
 
@@ -48,6 +57,9 @@ class AdminSettingsPayload(BaseModel):
     # Every field is optional: an omitted (or null) field keeps its current value (see PUT below), so a client
     # never has to invent a value for a field the user left empty.
     default_model: Optional[str] = None
+    # [{"id": <catalog id>, ...per-model overrides (MODEL_OVERRIDE_KEYS)}] or bare ids; saving applies it (load
+    # added, unload removed, reload changed entries).
+    loaded_models: Optional[List[Union[str, Dict[str, Any]]]] = None
     execution_target: Optional[str] = None
     gpu_device: Optional[str] = None
     backend_override: Optional[str] = None
@@ -161,7 +173,13 @@ def _settings_options() -> Dict[str, List[Dict[str, str]]]:
         "quantizations": QUANTIZATION_OPTIONS,
         "too_long_policies": TOO_LONG_POLICY_OPTIONS,
         "compile_modes": COMPILE_OPTIONS,
+        "model_override_keys": list(MODEL_OVERRIDE_KEYS),
     }
+
+
+def _start_apply_loaded_models() -> None:
+    """Load / unload / reload in the background (a load can take minutes); the admin page polls the states."""
+    threading.Thread(target=apply_loaded_models, name="g3-embed-apply-models", daemon=True).start()
 
 
 def _effective_model_storage_path(storage_path: str | None = None) -> str:
@@ -171,6 +189,8 @@ def _effective_model_storage_path(storage_path: str | None = None) -> str:
 
 
 def create_admin_api(app: FastAPI) -> FastAPI:
+    register_model_error_handlers(app)
+
     # --- Auth: username/password login backed by an httpOnly session cookie ---
     @app.post("/api/admin/auth/login")
     async def admin_login(payload: LoginPayload, request: Request, response: Response):
@@ -272,6 +292,7 @@ def create_admin_api(app: FastAPI) -> FastAPI:
             normalized = normalize_settings({**current_settings, **sent})
             current_settings.clear()
             current_settings.update(save_settings(normalized))
+        _start_apply_loaded_models()
         return {
             "ok": True,
             "settings": _public_settings(),
@@ -416,7 +437,8 @@ def create_admin_api(app: FastAPI) -> FastAPI:
         inputs = [str(item or "") for item in payload.inputs]
         if not inputs:
             raise HTTPException(status_code=400, detail="inputs must not be empty")
-        model_id = payload.model or _serialize_settings().get("default_model")
+        # Like the public routes: only a loaded model (empty = the default), never a load of another one.
+        model_id = resolve_served_model(payload.model)
         started = asyncio.get_running_loop().time()
         last_result = None
         for _ in range(repeat_count):

@@ -19,6 +19,7 @@ for path in (PROJECT_ROOT, TESTS_DIR):
         sys.path.insert(0, str(path))
 
 # The auth store is created lazily (get_auth_store), so importing the backend never writes the real logs/.
+from backend import genesis_embed_server_admin as admin_module  # noqa: E402
 from backend import genesis_embed_server_auth as auth  # noqa: E402
 from backend import genesis_embed_server_api as api  # noqa: E402
 from backend import genesis_embed_server_presets as presets  # noqa: E402
@@ -90,6 +91,9 @@ def isolated_state(monkeypatch, tmp_path):
     monkeypatch.setattr(api, "authorize_api_request", lambda request: None)
     monkeypatch.setattr(api, "media_slots", api._MediaSlots())
     monkeypatch.setattr(runtime, "_model_cache", {})
+    monkeypatch.setattr(runtime, "_model_states", {})
+    # Saving settings would load / unload models on a thread; tests call runtime.apply_loaded_models directly.
+    monkeypatch.setattr(admin_module, "_start_apply_loaded_models", lambda: None)
     monkeypatch.setattr(runtime, "_standalone_tokenizers", runtime.OrderedDict())
     saved = dict(current_settings)
     current_settings.clear()
@@ -124,8 +128,13 @@ def fake_model(monkeypatch):
     choice = RuntimeChoice(backend="pytorch", device="cpu", device_label="CPU", source="test", detail="test")
     monkeypatch.setattr(runtime, "resolve_runtime_choice", lambda settings: choice)
 
+    model.loads = []
+
     def load(runtime_key, settings, runtime_choice):
+        runtime._require_served(runtime_key.model_id)  # the real loader's last check
         if runtime_key not in runtime._model_cache:
+            model.loads.append(runtime_key)
+            runtime._evict_model_variants(runtime_key)
             runtime._model_cache[runtime_key] = {
                 "model": model,
                 "loaded_at": 0.0,
@@ -138,6 +147,8 @@ def fake_model(monkeypatch):
         return model, 0.0
 
     monkeypatch.setattr(runtime, "_load_model", load)
+    # Every catalog model counts as downloaded (loads never download; the real check looks at the model cache).
+    monkeypatch.setattr(runtime, "model_files_ready", lambda model_id, storage_path: True)
     # Tokenizer-only token checks (models not loaded yet) count with the same fake tokenizer.
     model.tokenizer_loads = []
 

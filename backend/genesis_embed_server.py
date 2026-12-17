@@ -17,8 +17,7 @@ from .genesis_embed_server_auth import get_auth_store
 from .genesis_embed_server_api import RequestBodyLimitMiddleware, create_api, request_validation_exception_handler
 from .genesis_embed_server_batching import EmbedBatchManager
 from .genesis_embed_server_globals import current_settings
-from .genesis_embed_server_model_manager import list_model_statuses
-from .genesis_embed_server_runtime import encode_texts
+from .genesis_embed_server_runtime import apply_loaded_models, encode_texts
 from .genesis_embed_server_presets import FIRST_START_PRESET, load_settings_or_first_start_preset
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -31,21 +30,22 @@ async def _encode_async(model_id: str, texts: list[str], settings: dict | None =
     return await asyncio.to_thread(encode_texts, model_id, texts, settings, token_counts)
 
 
-def _preload_default_model(model_id: str, cache_path: str) -> None:
-    """Load (and compile/warm up) the default model in the background so the first request does not pay for it.
+def _preload_loaded_models() -> None:
+    """Load (and compile/warm up) every model in loaded_models, default first, one after another, in the background
+    so the first request does not pay for it.
 
-    Only runs when the model is already in the local cache, so startup never triggers a download. Runs on a
-    daemon thread so a long compile warmup never blocks server shutdown.
+    A model that is not in the local cache is skipped (startup never downloads) and one that fails to load is
+    reported; neither blocks the others. Runs on a daemon thread so a long compile warmup never blocks shutdown.
     """
     try:
-        statuses = list_model_statuses(cache_path)
-        if not any(status["id"] == model_id and status["status"] == "ready" for status in statuses):
-            print(f"[G3_EMBED] Preload skipped: '{model_id}' is not in the local model cache.", file=sys.stderr)
-            return
-        encode_texts(model_id, ["warmup"])
-        print(f"[G3_EMBED] Preloaded default model '{model_id}'.", file=sys.stderr)
+        result = apply_loaded_models()
     except Exception as exc:
-        print(f"[G3_EMBED] Preload of '{model_id}' failed: {exc}", file=sys.stderr)
+        print(f"[G3_EMBED] Preload failed: {exc}", file=sys.stderr)
+        return
+    for model_id in result["loaded"]:
+        print(f"[G3_EMBED] Preloaded model '{model_id}'.", file=sys.stderr)
+    for model_id, error in result["failed"].items():
+        print(f"[G3_EMBED] Preload of '{model_id}' skipped or failed: {error}", file=sys.stderr)
 
 
 async def startup_server(app: FastAPI) -> None:
@@ -57,6 +57,7 @@ async def startup_server(app: FastAPI) -> None:
         print(f"[G3_EMBED] First start: no saved settings, applied the '{FIRST_START_PRESET}' preset.", file=sys.stderr)
     print(
         f"Loaded settings: model='{current_settings['default_model']}', "
+        f"served={[entry['id'] for entry in current_settings['loaded_models']]}, "
         f"target='{current_settings['execution_target']}', "
         f"backend_override='{current_settings['backend_override']}', cache='{current_settings['model_cache_path']}'",
         file=sys.stderr,
@@ -64,12 +65,7 @@ async def startup_server(app: FastAPI) -> None:
     batch_manager = EmbedBatchManager(_encode_async)
     app.state.embed_batch_manager = batch_manager
     await batch_manager.start()
-    threading.Thread(
-        target=_preload_default_model,
-        args=(str(current_settings.get("default_model") or ""), str(current_settings.get("model_cache_path", ""))),
-        name="g3-embed-preload",
-        daemon=True,
-    ).start()
+    threading.Thread(target=_preload_loaded_models, name="g3-embed-preload", daemon=True).start()
 
 
 async def shutdown_server(app: FastAPI) -> None:

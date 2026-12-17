@@ -37,7 +37,9 @@ PRESET_NAME_MAX_LENGTH = 64
 
 # Keys a preset may set: runtime, VRAM, batching, precision and device behaviour. Machine-specific values
 # (model_cache_path), the Hugging Face token, request policy (too_long_policy) and the per-request media limits stay
-# out, so loading a preset never touches them.
+# out, so loading a preset never touches them. loaded_models (which models are served, with their per-model
+# overrides) stays out too: a preset sets the global values, and its default_model applies only when that model is
+# one of the loaded models (else normalisation keeps the first loaded model).
 PRESET_KEYS = (
     "default_model",
     "execution_target",
@@ -255,4 +257,6 @@ def load_settings_or_first_start_preset() -> tuple[Dict[str, Any], bool]:
     if seed is None:
         return storage.load_settings(), False
     values = dict(BUILTIN_PRESETS[FIRST_START_PRESET]["values"])
-    return storage.save_settings({**storage.DEFAULT_SETTINGS, **values, **seed}), True
+    # loaded_models comes from the seed or else from default_model (normalize_settings migrates it).
+    defaults = {key: value for key, value in storage.DEFAULT_SETTINGS.items() if key != "loaded_models"}
+    return storage.save_settings({**defaults, **values, **seed}), True

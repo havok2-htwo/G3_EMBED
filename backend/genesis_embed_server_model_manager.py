@@ -113,6 +113,12 @@ def _directory_size_gb(path: Path | None) -> float | None:
     return round(total_bytes / BYTES_PER_GB, 2)
 
 
+def model_files_ready(model_id: str, storage_path: str) -> bool:
+    """Whether the model's weights are in the local model cache (what loading needs; loads never download)."""
+    repo_root = _repo_root_for_model(model_id, _resolve_storage_root(storage_path))
+    return repo_root.exists() and _resolve_snapshot_path(repo_root) is not None
+
+
 def list_model_statuses(storage_path: str) -> list[dict[str, Any]]:
     storage_root = _resolve_storage_root(storage_path)
     with _model_jobs_lock:

@@ -20,7 +20,6 @@ from .genesis_embed_server_globals import (
     MAX_INPUTS_PER_REQUEST,
     MAX_MEDIA_ITEMS_PER_FIELD,
     MEDIA_LIMIT_SETTINGS,
-    MODEL_OPTIONS,
     OTHER_ROUTES_MAX_BODY_MB,
     batch_history,
     current_settings,
@@ -49,6 +48,8 @@ from .genesis_embed_server_runtime import (
     GpuMemoryUnavailable,
     GpuOutOfMemory,
     InputTooLongError,
+    ModelNotLoadedError,
+    ModelNotReadyError,
     TokenCounts,
     count_input_tokens,
     encode_inputs,
@@ -56,7 +57,10 @@ from .genesis_embed_server_runtime import (
     get_runtime_status,
     reject_too_long_before_load,
     reported_max_seq_length,
+    resident_model_ids,
     resolve_backend,
+    resolve_served_model,
+    served_models,
 )
 from .genesis_embed_server_storage import log_embedding
 
@@ -432,9 +436,8 @@ async def embed_texts_for_request(
 
     with settings_lock:
         settings_snapshot = dict(current_settings)
-    effective_model = (model_id or settings_snapshot.get("default_model") or "").strip()
-    if not effective_model:
-        raise HTTPException(status_code=400, detail="model is required")
+    # Only models in loaded_models are served (empty = the default model); any other id is a 404, never a load.
+    effective_model = resolve_served_model(model_id)
 
     source_ip = request.client.host if request.client else "unknown"
     has_media = any(isinstance(item, MediaInputData) and item.has_media() for item in inputs)
@@ -462,6 +465,8 @@ async def embed_texts_for_request(
             "batched": batched,
         }
         _record_history(entry)
+        if isinstance(exc, (ModelNotLoadedError, ModelNotReadyError)):
+            raise  # answered by model_error_handler
         raise _http_error(exc, has_media=has_media) from exc
 
     entry = {
@@ -622,6 +627,27 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 
+async def model_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    """404 model_not_loaded / 503 model_not_ready, in the OpenAI error shape (plus this service's "detail")."""
+    if isinstance(exc, ModelNotLoadedError):
+        status, code, loaded = 404, "model_not_loaded", exc.loaded_models
+    else:
+        status, code, loaded = 503, "model_not_ready", served_models()
+    message = str(exc)
+    return JSONResponse(
+        status_code=status,
+        content={
+            "error": {"code": code, "message": message, "type": "invalid_request_error", "loaded_models": loaded},
+            "detail": {"error": code, "message": message, "loaded_models": loaded},
+        },
+    )
+
+
+def register_model_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(ModelNotLoadedError, model_error_handler)
+    app.add_exception_handler(ModelNotReadyError, model_error_handler)
+
+
 def _media_health(settings_snapshot: dict[str, Any], backend: str | None) -> dict[str, Any]:
     limits = MediaLimits.from_settings(settings_snapshot)
     spec = get_model_spec(str(settings_snapshot.get("default_model") or ""))
@@ -629,7 +655,17 @@ def _media_health(settings_snapshot: dict[str, Any], backend: str | None) -> dic
     return {"modalities": modalities, "limits": public_limits(limits)}
 
 
+def _default_model_backend() -> str | None:
+    """Backend of the default model (its loaded_models overrides included), without loading it."""
+    try:
+        return resolve_backend("")
+    except Exception:
+        return None
+
+
 def create_api(app: FastAPI) -> FastAPI:
+    register_model_error_handlers(app)
+
     @app.get("/health")
     async def health():
         with settings_lock:
@@ -639,6 +675,8 @@ def create_api(app: FastAPI) -> FastAPI:
             "ok": True,
             "service": "G3_EMBED",
             "default_model": settings_snapshot.get("default_model"),
+            # Configured models (default first); loaded_models below lists what is resident right now.
+            "served_models": served_models(),
             "settings": {
                 "execution_target": settings_snapshot.get("execution_target"),
                 "backend_override": settings_snapshot.get("backend_override"),
@@ -646,7 +684,7 @@ def create_api(app: FastAPI) -> FastAPI:
                 "compile_mode": settings_snapshot.get("compile_mode"),
                 "batching_enabled": settings_snapshot.get("batching_enabled"),
             },
-            "media": _media_health(settings_snapshot, (runtime.get("resolved_runtime") or {}).get("backend")),
+            "media": _media_health(settings_snapshot, _default_model_backend()),
             **runtime,
         }
 
@@ -674,18 +712,24 @@ def create_api(app: FastAPI) -> FastAPI:
     async def v1_models(request: Request):
         # Same gate as the embedding routes: open while no API key exists.
         authorize_api_request(request)
+        # Only the configured models (loaded_models), default first; "loaded" = resident right now (false while
+        # loading or after a failed load), so the list never empties while a model warms up.
+        ids = served_models()
+        resident = resident_model_ids()
         return {
             "object": "list",
             "data": [
                 {
-                    "id": option["value"],
+                    "id": model_id,
                     "object": "model",
                     "created": 0,
                     "owned_by": "g3_embed",
                     # vLLM's field: clients size their inputs by it.
-                    **({"max_model_len": window} if (window := reported_max_seq_length(option["value"])) else {}),
+                    **({"max_model_len": window} if (window := reported_max_seq_length(model_id)) else {}),
+                    "default": index == 0,
+                    "loaded": model_id in resident,
                 }
-                for option in MODEL_OPTIONS
+                for index, model_id in enumerate(ids)
             ],
         }
 

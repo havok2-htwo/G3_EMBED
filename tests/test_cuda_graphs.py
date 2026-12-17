@@ -95,7 +95,8 @@ def test_settings_defaults_and_payload():
         ("cuda", "intfloat/multilingual-e5-large", True, False),
     ],
 )
-def test_runtime_key_cuda_graphs(monkeypatch, device, model_id, enabled, expected):
+def test_runtime_key_cuda_graphs(monkeypatch, settings, device, model_id, enabled, expected):
+    settings(loaded_models=[GEMMA, "intfloat/multilingual-e5-large"])
     choice = RuntimeChoice(backend="pytorch", device=device, device_label=device, source="test", detail="test")
     monkeypatch.setattr(runtime, "resolve_runtime_choice", lambda settings: choice)
     key, _, _ = runtime.build_runtime_key(model_id, {"cuda_graphs": enabled})

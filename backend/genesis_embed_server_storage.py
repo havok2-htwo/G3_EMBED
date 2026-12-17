@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .genesis_embed_server_globals import (
     BACKEND_OPTIONS,
@@ -16,6 +17,7 @@ from .genesis_embed_server_globals import (
     MAX_SEQ_LENGTH_LIMIT,
     MEDIA_LIMIT_SETTINGS,
     MEDIA_TOGGLE_SETTINGS,
+    MODEL_OVERRIDE_KEYS,
     MODEL_SPECS,
     PRECISION_OPTIONS,
     QUANTIZATION_OPTIONS,
@@ -25,6 +27,8 @@ from .genesis_embed_server_globals import (
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "default_model": DEFAULT_MODEL_ID,
+    # The models this server serves (and loads), in order; entries may override MODEL_OVERRIDE_KEYS.
+    "loaded_models": [{"id": DEFAULT_MODEL_ID}],
     "execution_target": "auto",
     "gpu_device": "auto",
     "backend_override": "auto",
@@ -73,8 +77,77 @@ def normalize_gpu_device(value: Any) -> str:
     return "auto"
 
 
+def _catalog_id(value: Any) -> Optional[str]:
+    """The catalog id matching value (case-insensitive), None for anything else."""
+    text = str(value or "").strip().lower()
+    return next((model_id for model_id in MODEL_SPECS if model_id.lower() == text), None) if text else None
+
+
+def normalize_model_overrides(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """The per-model overrides of one loaded_models entry, normalised like the global settings.
+
+    Only MODEL_OVERRIDE_KEYS count; a missing, null or empty value means "use the global value".
+    """
+    present = {key: entry[key] for key in MODEL_OVERRIDE_KEYS if entry.get(key) is not None and entry.get(key) != ""}
+    if not present:
+        return {}
+    normalized = _normalize_values(present)
+    return {key: normalized[key] for key in present}
+
+
+def normalize_loaded_models(value: Any, default_model: str) -> List[Dict[str, Any]]:
+    """Catalog ids only, no duplicates, order kept; a bare id string counts as an entry without overrides.
+
+    Missing or empty (settings files from before loaded_models existed) -> [{"id": default_model}], so an updated
+    server serves exactly what it served before.
+    """
+    entries: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in value if isinstance(value, list) else []:
+        if isinstance(item, str):
+            item = {"id": item}
+        if not isinstance(item, dict):
+            continue
+        model_id = _catalog_id(item.get("id"))
+        if model_id is None or model_id in seen:
+            continue
+        seen.add(model_id)
+        entries.append({"id": model_id, **normalize_model_overrides(item)})
+    return entries or [{"id": default_model}]
+
+
+def served_model_ids(settings: Dict[str, Any]) -> List[str]:
+    """Configured model ids, default model first (the order models are loaded and listed in)."""
+    ids = [str(entry.get("id")) for entry in settings.get("loaded_models") or [] if isinstance(entry, dict)]
+    default_model = str(settings.get("default_model") or "")
+    if default_model in ids:
+        ids.remove(default_model)
+        ids.insert(0, default_model)
+    return ids
+
+
+def model_overrides(settings: Dict[str, Any], model_id: str) -> Dict[str, Any]:
+    for entry in settings.get("loaded_models") or []:
+        if isinstance(entry, dict) and entry.get("id") == model_id:
+            return {key: entry[key] for key in MODEL_OVERRIDE_KEYS if key in entry}
+    return {}
+
+
+def apply_model_overrides(settings: Dict[str, Any], model_id: str) -> Dict[str, Any]:
+    """settings with model_id's loaded_models overrides on top (a copy)."""
+    return {**settings, **model_overrides(settings, model_id)}
+
+
 def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     source = settings or {}
+    values = _normalize_values(source)
+    loaded_models = normalize_loaded_models(source.get("loaded_models"), values["default_model"])
+    if values["default_model"] not in {entry["id"] for entry in loaded_models}:
+        values["default_model"] = loaded_models[0]["id"]
+    return {"default_model": values.pop("default_model"), "loaded_models": loaded_models, **values}
+
+
+def _normalize_values(source: Dict[str, Any]) -> Dict[str, Any]:
     default_model = str(source.get("default_model", DEFAULT_SETTINGS["default_model"])).strip()
     if default_model not in MODEL_SPECS:
         default_model = DEFAULT_SETTINGS["default_model"]
@@ -141,13 +214,14 @@ def normalize_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 def load_settings() -> Dict[str, Any]:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     if not SETTINGS_FILE.exists():
-        return DEFAULT_SETTINGS.copy()
+        return copy.deepcopy(DEFAULT_SETTINGS)
 
     try:
-        return normalize_settings(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
+        loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return normalize_settings(loaded if isinstance(loaded, dict) else {})
     except (json.JSONDecodeError, OSError) as exc:
         print(f"[G3_EMBED] Could not load settings: {exc}", file=sys.stderr)
-        return DEFAULT_SETTINGS.copy()
+        return copy.deepcopy(DEFAULT_SETTINGS)
 
 
 def save_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
