@@ -41,7 +41,7 @@ import {
 import { ApiKeysPanel } from "./ApiKeysPanel";
 import { fmtDateTime, fmtDuration, fmtFixed, fmtGb, fmtMs, fmtNum, fmtRate } from "./format";
 import { PerfPanel, clearPerfHistory, gpuTitle, usePerfFeed, usePerfLatest } from "./PerfPanel";
-import { ServedModelsPanel } from "./ServedModelsPanel";
+import { ServedModelsPanel } from "./LegacyServedModelsPanel"; // replaced by the shared ServedModelsPanel when the Models tab is rewired
 import { CopyButton, ToastHost, toast } from "./Toasts";
 import { useVisiblePolling } from "./usePolling";
 
