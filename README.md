@@ -58,7 +58,9 @@ the state resident / loading / failed / not downloaded with device and VRAM) or 
   (resident right now). `/health` adds `served_models`; `loaded_models` there stays the resident list.
 - **Per-model overrides** (`MODEL_OVERRIDE_KEYS`): `execution_target`, `gpu_device`, `backend_override`,
   `precision`, `quantization`, `compile_mode`, `cuda_graphs`, `warmup_on_load`, `max_seq_length`,
-  `encode_batch_size`. A missing key uses the global value from Settings. Example, the old and the new model side by
+  `encode_batch_size`. A missing key uses the global value from Settings. `bfloat16` (global or per model) on a
+  card older than Ampere (compute capability < 8.0, e.g. the RTX 2070 SUPER) loads as `float16` with a log line;
+  the Models tab shows it as `bfloat16 → float16`. Example, the old and the new model side by
   side during a migration, the second one on the second card:
 
   ```json

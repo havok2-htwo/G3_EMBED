@@ -30,6 +30,8 @@ export type ModelState = {
   device: string | null;
   backend: string | null;
   precision: string | null;
+  /** dtype the weights were loaded in (e.g. float16 for bfloat16 on a pre-Ampere card); null if the backend chose. */
+  dtype?: string | null;
   quantization: string | null;
   vram_mb: number | null;
 };

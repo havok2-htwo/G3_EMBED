@@ -11,9 +11,14 @@ type SelectKey = "execution_target" | "gpu_device" | "backend_override" | "preci
 type FlagKey = "cuda_graphs" | "warmup_on_load";
 type NumberOverrideKey = "max_seq_length" | "encode_batch_size";
 
-const SELECT_OVERRIDES: Array<{ key: SelectKey; label: string; options: (options: Options) => Options["models"] }> = [
+const SELECT_OVERRIDES: Array<{ key: SelectKey; label: string; options: (options: Options) => Options["models"]; hint?: string }> = [
   { key: "gpu_device", label: "GPU", options: (options) => options.gpu_devices },
-  { key: "precision", label: "Precision", options: (options) => options.precisions },
+  {
+    key: "precision",
+    label: "Precision",
+    options: (options) => options.precisions,
+    hint: "bfloat16 needs an RTX 30xx or newer card; on an older one (e.g. RTX 2070 SUPER) the model loads as float16.",
+  },
   { key: "quantization", label: "Quantization", options: (options) => options.quantizations },
   { key: "compile_mode", label: "Compile", options: (options) => options.compile_modes },
   { key: "execution_target", label: "Target", options: (options) => options.execution_targets },
@@ -34,6 +39,11 @@ const sameDraft = (a: Draft, b: Draft) => JSON.stringify(a) === JSON.stringify(b
 
 function draftFrom(saved: AdminSettings): Draft {
   return { entries: (saved.loaded_models ?? []).map((entry) => ({ ...entry })), defaultModel: saved.default_model };
+}
+
+function precisionText(state: ModelState) {
+  // The requested precision, and the dtype it really loaded in when that differs (bfloat16 -> float16 on an RTX 20xx).
+  return state.dtype && state.dtype !== state.precision ? `${state.precision} → ${state.dtype}` : state.precision;
 }
 
 function overrideSummary(entry: LoadedModelEntry) {
@@ -162,7 +172,7 @@ export function ServedModelsPanel({
                     {served || state ? stateBadge(state) : <span className="dim">—</span>}
                     {state?.error ? <div className="field-error">{state.error}</div> : null}
                   </td>
-                  <td>{state?.device ? [state.device, state.precision, state.quantization && state.quantization !== "none" ? state.quantization : null].filter(Boolean).join(" · ") : "—"}</td>
+                  <td>{state?.device ? [state.device, precisionText(state), state.quantization && state.quantization !== "none" ? state.quantization : null].filter(Boolean).join(" · ") : "—"}</td>
                   <td className="num">{state?.vram_mb != null ? `${fmtNum(state.vram_mb)} MB` : "—"}</td>
                   <td className="wrap">
                     {served ? (
@@ -187,7 +197,7 @@ export function ServedModelsPanel({
           <p className="hint field-wide">
             Overrides for <span className="mono">{editingEntry.id}</span>. Empty = the global value from Settings.
           </p>
-          {SELECT_OVERRIDES.map(({ key, label, options: pick }) => (
+          {SELECT_OVERRIDES.map(({ key, label, options: pick, hint }) => (
             <label className="field" key={key}>
               <span className="field-label">{label}</span>
               <select value={String(editingEntry[key] ?? "")} disabled={busy} onChange={(event) => setOverride(editingEntry.id, key, event.target.value)}>
@@ -196,6 +206,7 @@ export function ServedModelsPanel({
                   <option key={option.value} value={option.value}>{option.label}</option>
                 ))}
               </select>
+              {hint ? <span className="hint">{hint}</span> : null}
             </label>
           ))}
           {FLAG_OVERRIDES.map(({ key, label }) => (

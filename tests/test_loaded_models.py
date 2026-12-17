@@ -296,6 +296,16 @@ def test_a_failed_load_is_not_retried_by_every_request(client, device_aware_choi
     assert len(attempts) == 4 and attempts[-1].device == "cpu"
 
 
+@pytest.mark.parametrize("capability, expected", [((7, 5), "float16"), ((8, 6), "bfloat16")])
+def test_bfloat16_falls_back_to_float16_on_a_pre_ampere_card(monkeypatch, capsys, capability, expected):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    choice = RuntimeChoice("pytorch", "cuda:1", "GPU 1", "test", "test")
+    kwargs = runtime._model_kwargs_for_precision(choice, "bfloat16")
+    assert kwargs["dtype"] == getattr(torch, expected)
+    assert ("not supported on cuda:1" in capsys.readouterr().out) == (expected == "float16")
+
+
 class _CyclicModel:
     """Stands in for a loaded model: the real preprocess patch puts it in a reference cycle, so only gc frees it."""
 

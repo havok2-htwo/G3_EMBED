@@ -190,6 +190,16 @@ def _model_kwargs_for_precision(
             selected = "bfloat16"
         else:
             selected = "float16"
+    elif selected == "bfloat16" and choice.device.startswith("cuda"):
+        major, minor = torch.cuda.get_device_capability(torch.device(choice.device))
+        if major < 8:
+            # Pre-Ampere cards (RTX 20xx, compute capability 7.x) have no bf16 units; it would run emulated or fail.
+            print(
+                f"[G3_EMBED] precision bfloat16 is not supported on {choice.device} (compute capability "
+                f"{major}.{minor} < 8.0); loading as float16",
+                flush=True,
+            )
+            selected = "float16"
     dtype_by_name = {
         "float16": torch.float16,
         "bfloat16": torch.bfloat16,
@@ -487,6 +497,7 @@ def _load_model(runtime_key: RuntimeKey, settings: dict[str, Any], choice: Runti
             # Never download while loading: models are downloaded on the admin page only.
             "local_files_only": True,
         }
+        model_kwargs: dict[str, Any] = {}
         if choice.backend == "openvino":
             kwargs["backend"] = "openvino"
             kwargs["device"] = choice.device
@@ -547,6 +558,9 @@ def _load_model(runtime_key: RuntimeKey, settings: dict[str, Any], choice: Runti
             "cuda_graphs": graph_runner,
             # None when compile_mode is off; else whether dynamo really compiled (see _CompileProbe).
             "compile": compile_status,
+            # The torch dtype the weights were loaded in (e.g. float16 for bfloat16 on a pre-Ampere card); None if
+            # the backend chose it.
+            "dtype": str(model_kwargs["dtype"]).removeprefix("torch.") if model_kwargs.get("dtype") is not None else None,
             # CUDA memory the weights took (allocated before/after construction); None off CUDA.
             "weights_mb": round(weights_bytes / (1024 * 1024), 1) if weights_bytes is not None else None,
         }
@@ -811,6 +825,7 @@ def model_states() -> list[dict[str, Any]]:
                 "device": key.device,
                 "backend": key.backend,
                 "precision": key.precision,
+                "dtype": value.get("dtype"),
                 "quantization": key.quantization,
                 "vram_mb": round((weights_mb or 0) + (graph_mb or 0), 1) if weights_mb is not None else None,
             })
@@ -824,6 +839,7 @@ def model_states() -> list[dict[str, Any]]:
                 "device": None,
                 "backend": None,
                 "precision": None,
+                "dtype": None,
                 "quantization": None,
                 "vram_mb": None,
             })
