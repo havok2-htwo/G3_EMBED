@@ -147,6 +147,9 @@ def fake_model(monkeypatch):
         return model, 0.0
 
     monkeypatch.setattr(runtime, "_load_model", load)
+    # A resident model binds its card on every pass (outside _load_model); the fake model has no real card, also
+    # when a test pretends CUDA (_is_cuda_pytorch -> True).
+    monkeypatch.setattr(runtime, "_bind_cuda_device", lambda device: None)
     # Every catalog model counts as downloaded (loads never download; the real check looks at the model cache).
     monkeypatch.setattr(runtime, "model_files_ready", lambda model_id, storage_path: True)
     # Tokenizer-only token checks (models not loaded yet) count with the same fake tokenizer.
