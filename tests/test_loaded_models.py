@@ -49,11 +49,41 @@ def test_old_settings_file_migrates_to_its_default_model(tmp_path):
     assert storage.normalize_settings({})["loaded_models"] == [{"id": GEMMA}]
 
 
-def test_old_live_file_keeps_serving_exactly_the_old_model():
-    old = {"default_model": GEMMA, "precision": "auto", "gpu_device": "auto", "encode_batch_size": 2}
-    normalized = storage.normalize_settings(old)
-    assert normalized["loaded_models"] == [{"id": GEMMA}]
-    assert storage.apply_model_overrides(normalized, GEMMA) == normalized
+# The live G3_EMBED settings file of 17.12.2026 (Optimus), token and cache path left out, plus non-default values
+# for every model-specific key, so a value lost or replaced on the way to the load would show.
+LIVE_FILE_BEFORE_LOADED_MODELS = {
+    "default_model": E5, "execution_target": "nvidia", "gpu_device": "cuda:1", "backend_override": "pytorch",
+    "batching_enabled": True, "batch_wait_time_ms": 25, "batch_max_texts": 32, "batch_max_chars": 64000,
+    "encode_batch_size": 3, "max_seq_length": 512, "too_long_policy": "reject", "precision": "float16",
+    "quantization": "none", "compile_mode": "regional", "cuda_graphs": False, "warmup_on_load": True,
+    "idle_trim_seconds": 5, "image_inputs_enabled": True, "audio_inputs_enabled": True, "video_inputs_enabled": True,
+    "max_images_per_input": 4, "max_images_per_request": 16, "max_audio_clips_per_input": 2,
+    "max_audio_seconds_per_clip": 30, "max_audio_seconds_per_request": 120, "max_videos_per_request": 1,
+    "max_video_frames": 8, "max_media_item_mb": 8, "max_image_megapixels": 25, "max_request_mb": 32,
+    "media_pass_budget_mb": 1200, "max_concurrent_media_requests": 2,
+}
+
+
+def test_old_live_file_keeps_serving_exactly_the_old_model(tmp_path, monkeypatch):
+    old = LIVE_FILE_BEFORE_LOADED_MODELS
+    (tmp_path / "genesis_embed_settings.json").write_text(json.dumps(old), encoding="utf-8")
+    loaded = storage.load_settings()
+    assert loaded["loaded_models"] == [{"id": E5}]
+    # Every value of the old file survives the migration unchanged.
+    assert {key: loaded[key] for key in old} == old
+    current_settings.clear()
+    current_settings.update(loaded)
+    seen = []
+    monkeypatch.setattr(
+        runtime, "resolve_runtime_choice", lambda s: seen.append(s) or RuntimeChoice("pytorch", s["gpu_device"], "", "", "")
+    )
+    # A request without a model, and one naming it, run on exactly the old file's values (what main did).
+    for requested in (None, E5):
+        key, choice, effective = runtime.build_runtime_key(requested)
+        assert key == runtime.RuntimeKey(E5, "pytorch", "cuda:1", "float16", "regional", "none", False)
+        assert {name: effective[name] for name in old} == old and choice.device == "cuda:1"
+    assert seen and all({name: values[name] for name in old} == old for values in seen)
+    assert runtime.served_models() == [E5]
 
 
 def test_loaded_models_are_normalized():
