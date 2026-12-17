@@ -13,3 +13,5 @@ bitsandbytes>=0.46.1,<1.0; platform_system != "Darwin"
 pillow>=10.0
 soundfile>=0.12,<1.0
 scipy>=1.10,<2.0
+# NVML for the GPU utilisation of GET /v1/load and the admin perf panel (optional at runtime).
+nvidia-ml-py>=12.0

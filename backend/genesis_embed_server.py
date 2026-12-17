@@ -12,8 +12,9 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from .g3_load import install_load_meter
 from .genesis_embed_server_admin import create_admin_api
-from .genesis_embed_server_auth import get_auth_store
+from .genesis_embed_server_auth import authorize_api_request, get_auth_store
 from .genesis_embed_server_api import RequestBodyLimitMiddleware, create_api, request_validation_exception_handler
 from .genesis_embed_server_batching import EmbedBatchManager
 from .genesis_embed_server_globals import current_settings
@@ -90,6 +91,22 @@ app.add_middleware(RequestBodyLimitMiddleware)
 app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
 app = create_api(app)
 app = create_admin_api(app)
+
+
+def _embed_queue_depth() -> int:
+    manager = getattr(app.state, "embed_batch_manager", None)
+    return manager.queue_depth() if manager is not None else 0
+
+
+# GET /v1/load (shared G3 load meter, schema 1): busy/requests per window, own vs. other senders, card utilisation.
+# Before the catch-all route below, so /v1/load is matched first. Same gate as /v1/models.
+install_load_meter(
+    app,
+    service="embed",
+    paths=("/embed", "/v1/embeddings"),
+    authorize=authorize_api_request,
+    queue_probe=_embed_queue_depth,
+)
 
 
 def _frontend_index_response() -> Union[HTMLResponse, FileResponse]:
