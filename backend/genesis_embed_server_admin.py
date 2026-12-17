@@ -290,6 +290,14 @@ def create_admin_api(app: FastAPI) -> FastAPI:
             elif token and token != mask_token(stored_token):
                 sent["huggingface_token"] = token
             normalized = normalize_settings({**current_settings, **sent})
+            requested_default = str(sent.get("default_model", "")).strip()
+            if requested_default and normalized["default_model"] != requested_default:
+                # Normalisation would quietly pick the first served model instead: refuse, nothing is saved.
+                served = [entry["id"] for entry in normalized["loaded_models"]]
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"default_model '{requested_default[:200]}' is not one of the served models (loaded_models): {served}",
+                )
             current_settings.clear()
             current_settings.update(save_settings(normalized))
         _start_apply_loaded_models()

@@ -360,6 +360,20 @@ def test_admin_put_saves_loaded_models_and_applies(admin_client, monkeypatch, tm
     assert current_settings["loaded_models"] == expected
 
 
+def test_admin_put_refuses_a_default_model_that_is_not_served(admin_client, tmp_path):
+    assert admin_client.put("/api/admin/settings", json={"loaded_models": [E5, GEMMA], "default_model": GEMMA}).status_code == 200
+    for body in ({"default_model": MINILM}, {"loaded_models": [E5], "default_model": GEMMA}, {"default_model": "no/such-model"}):
+        response = admin_client.put("/api/admin/settings", json=body)
+        assert response.status_code == 400 and "not one of the served models" in response.text, body
+    # Nothing was saved: the default and the served list are unchanged (not silently the first served model).
+    saved = json.loads((tmp_path / "genesis_embed_settings.json").read_text())
+    assert current_settings["default_model"] == saved["default_model"] == GEMMA
+    assert [entry["id"] for entry in current_settings["loaded_models"]] == [E5, GEMMA]
+    # Removing the default from the list without naming a new one still picks the first served model.
+    assert admin_client.put("/api/admin/settings", json={"loaded_models": [E5]}).status_code == 200
+    assert current_settings["default_model"] == E5
+
+
 @pytest.mark.parametrize("route", ["/api/admin/compare", "/api/admin/benchmark"])
 def test_admin_tools_use_only_loaded_models(admin_client, fake_model, route):
     body = {"model": E5, "text_a": "a", "text_b": "b"} if route.endswith("compare") else {"model": E5, "inputs": ["a"]}

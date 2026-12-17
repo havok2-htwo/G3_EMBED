@@ -445,7 +445,8 @@ Updates settings:
   `cuda_graphs`, `warmup_on_load`, `max_seq_length`, `encode_batch_size`; a missing, `null` or `""` value means
   "global value". Saving applies it in the background: removed models unload, added ones load, a model whose
   effective settings changed reloads, the others keep serving (`model_states` shows the progress). Omitted = kept.
-- `default_model` (must be one of `loaded_models`, else the first entry)
+- `default_model` (must be one of `loaded_models`: a `PUT` naming another model answers 400 and saves nothing; a stored
+  file whose default is not served falls back to the first entry)
 - `execution_target`
 - `gpu_device` (`auto` or `cuda:N`, numbered like nvidia-smi; optional, an omitted value keeps the stored GPU)
 - `backend_override`
@@ -512,7 +513,7 @@ Tier values, measured on an RTX 5090 (EmbeddingGemma 2 bf16, CUDA graphs, `compi
 }
 ```
 
-Preset keys (everything else is dropped; `loaded_models` is never part of a preset, and a preset's `default_model` applies only when that model is served): `default_model`, `execution_target`, `gpu_device`, `backend_override`, `precision`, `quantization`, `compile_mode`, `cuda_graphs`, `warmup_on_load`, `batching_enabled`, `batch_wait_time_ms`, `batch_max_texts`, `batch_max_chars`, `encode_batch_size`, `encode_token_batching`, `max_seq_length`, `media_pass_budget_mb`, `max_concurrent_media_requests`, `idle_trim_seconds`. The cache path, the Hugging Face token, `too_long_policy` and the per-request media limits are never stored in a preset.
+Preset keys (everything else is dropped; `loaded_models` is never part of a preset, and a preset's `default_model` only seeds a first start: the dashboard never applies it): `default_model`, `execution_target`, `gpu_device`, `backend_override`, `precision`, `quantization`, `compile_mode`, `cuda_graphs`, `warmup_on_load`, `batching_enabled`, `batch_wait_time_ms`, `batch_max_texts`, `batch_max_chars`, `encode_batch_size`, `encode_token_batching`, `max_seq_length`, `media_pass_budget_mb`, `max_concurrent_media_requests`, `idle_trim_seconds`. The cache path, the Hugging Face token, `too_long_policy` and the per-request media limits are never stored in a preset.
 
 ### `PUT /api/admin/settings/presets/{name}`
 

@@ -38,8 +38,8 @@ PRESET_NAME_MAX_LENGTH = 64
 # Keys a preset may set: runtime, VRAM, batching, precision and device behaviour. Machine-specific values
 # (model_cache_path), the Hugging Face token, request policy (too_long_policy) and the per-request media limits stay
 # out, so loading a preset never touches them. loaded_models (which models are served, with their per-model
-# overrides) stays out too: a preset sets the global values, and its default_model applies only when that model is
-# one of the loaded models (else normalisation keeps the first loaded model).
+# overrides) stays out too: a preset sets the global values. Its default_model only seeds a first start; the dashboard
+# never applies it (the default is chosen among the served models on the Models tab).
 PRESET_KEYS = (
     "default_model",
     "execution_target",

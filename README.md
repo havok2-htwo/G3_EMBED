@@ -76,7 +76,8 @@ the state resident / loading / failed / not downloaded with device and VRAM) or 
   value it does not override) is reloaded; the other models keep serving. Startup loads every entry, default first,
   one after another; a model that is missing or fails is logged and reported, the others still load.
 - **Migration:** a settings file without `loaded_models` serves `[{"id": <its default_model>}]`, i.e. exactly what
-  it served before. Presets never set `loaded_models`; a preset's `default_model` applies only to a served model.
+  it served before. Presets never set `loaded_models` and, on the dashboard, never change the default model (a
+  preset's `default_model` only seeds a first start). A `PUT` whose `default_model` is not served answers 400.
 
 ## Quick Start
 
