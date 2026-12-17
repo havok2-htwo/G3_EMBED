@@ -6,6 +6,7 @@ import {
   ApiKeyInfo,
   BenchmarkResponse,
   CompareResponse,
+  LoadedModelEntry,
   ManagedModel,
   MediaCounts,
   QueueResponse,
@@ -40,6 +41,7 @@ import {
 import { ApiKeysPanel } from "./ApiKeysPanel";
 import { fmtDateTime, fmtDuration, fmtFixed, fmtGb, fmtMs, fmtNum, fmtRate } from "./format";
 import { PerfPanel, clearPerfHistory, gpuTitle, usePerfFeed, usePerfLatest } from "./PerfPanel";
+import { ServedModelsPanel } from "./ServedModelsPanel";
 import { CopyButton, ToastHost, toast } from "./Toasts";
 import { useVisiblePolling } from "./usePolling";
 
@@ -79,6 +81,7 @@ type SettingsForm = { [K in keyof AdminSettings]: AdminSettings[K] extends numbe
 
 const emptySettings: AdminSettings = {
   default_model: "",
+  loaded_models: [],
   execution_target: "auto",
   gpu_device: "auto",
   backend_override: "auto",
@@ -158,7 +161,10 @@ const MEDIA_TOGGLES: Array<{ key: "image_inputs_enabled" | "audio_inputs_enabled
   { key: "video_inputs_enabled", label: "Allow video (frames)" },
 ];
 
-const SETTINGS_KEYS = (Object.keys(emptySettings) as Array<keyof AdminSettings>).filter((key) => key !== "huggingface_token");
+// The served models and the default model are saved from the Models tab (ServedModelsPanel), not with this form.
+const SETTINGS_KEYS = (Object.keys(emptySettings) as Array<keyof AdminSettings>).filter(
+  (key) => key !== "huggingface_token" && key !== "loaded_models" && key !== "default_model",
+);
 
 function fieldError(key: NumberKey, value: number | ""): string | null {
   const spec = NUMBER_FIELDS[key];
@@ -728,6 +734,25 @@ export default function App() {
   }
 
   // ---------- model actions ----------
+  const [servedBusy, setServedBusy] = useState(false);
+
+  async function handleApplyServedModels(entries: LoadedModelEntry[], defaultModel: string) {
+    setServedBusy(true);
+    try {
+      // Only these two fields: every other setting keeps its saved value.
+      const response = await saveSettings({ loaded_models: entries, default_model: defaultModel });
+      applySettingsResponse(response, false);
+      const savedIds = response.settings.loaded_models.map((entry) => entry.id);
+      const dropped = entries.map((entry) => entry.id).filter((id) => !savedIds.includes(id));
+      if (dropped.length > 0) toast.warn(`Saved. The server dropped: ${dropped.join(", ")}.`);
+      else toast.ok("Served models saved. Loading and unloading runs in the background; the state column follows.");
+    } catch (error) {
+      if (!handleAuthError(error)) toast.error(`Could not save the served models: ${errorText(error, "request failed")}`);
+    } finally {
+      setServedBusy(false);
+    }
+  }
+
   async function handleRefreshModels() {
     setModelsRefreshing(true);
     await refreshModelsQuiet();
@@ -748,8 +773,10 @@ export default function App() {
   }
 
   async function handleDeleteModel(model: ManagedModel) {
-    const loaded = model.id === defaultModel ? "\n\nIt is the default model: the next request downloads it again." : "";
-    if (!window.confirm(`Delete cached model "${model.id}"?\n\nIt must be downloaded again before it can be loaded.${loaded}`)) return;
+    const served = saved.loaded_models.some((entry) => entry.id === model.id)
+      ? "\n\nIt is a served model: it stays loaded until it is unloaded, and cannot be loaded again until it is downloaded again."
+      : "";
+    if (!window.confirm(`Delete cached model "${model.id}"?\n\nIt must be downloaded again before it can be loaded.${served}`)) return;
     setModelBusy({ id: model.id, kind: "delete" });
     try {
       const response = await deleteModel(model.id);
@@ -981,7 +1008,7 @@ export default function App() {
             </thead>
             <tbody>
               {loadedModels.length === 0 ? (
-                <tr><td colSpan={6} className="empty">No model loaded. The default model loads on the first request.</td></tr>
+                <tr><td colSpan={6} className="empty">No model resident. Served models load at startup and when they are saved on the Models tab.</td></tr>
               ) : (
                 loadedModels.map((model, index) => (
                   <tr key={`${model.model_id ?? "model"}-${model.device ?? index}-${model.precision ?? ""}`}>
@@ -1001,10 +1028,12 @@ export default function App() {
     </>
   );
 
+  // Only served models: the server refuses every other model (HTTP 404) and never loads it.
+  const servedIds = saved.loaded_models.map((entry) => entry.id);
   const modelSelect = (value: string, onChange: (value: string) => void, id: string) => (
-    <select id={id} value={value || defaultModel} onChange={(event) => onChange(event.target.value === defaultModel ? "" : event.target.value)}>
-      {settingsOptions.models.map((option) => (
-        <option key={option.value} value={option.value}>{option.label}{option.value === defaultModel ? " (default)" : ""}</option>
+    <select id={id} value={value && servedIds.includes(value) ? value : defaultModel} onChange={(event) => onChange(event.target.value === defaultModel ? "" : event.target.value)}>
+      {servedIds.map((modelId) => (
+        <option key={modelId} value={modelId}>{optionLabel(settingsOptions.models, modelId)}{modelId === defaultModel ? " (default)" : ""}</option>
       ))}
     </select>
   );
@@ -1047,6 +1076,15 @@ export default function App() {
 
   const cachePathDirty = settingsForm.model_cache_path !== saved.model_cache_path;
   const models = (
+    <>
+    <ServedModelsPanel
+      saved={saved}
+      catalog={managedModels}
+      options={settingsOptions}
+      states={runtime?.model_states ?? []}
+      busy={servedBusy}
+      onApply={handleApplyServedModels}
+    />
     <section className="panel" aria-labelledby="models-title">
       <div className="panel-head">
         <h2 id="models-title">Model cache</h2>
@@ -1100,10 +1138,11 @@ export default function App() {
         </table>
       </div>
     </section>
+    </>
   );
 
   const isDirty = (key: keyof AdminSettings) => (dirtyKeys as Array<keyof AdminSettings>).includes(key);
-  const selectField = (key: "default_model" | "execution_target" | "gpu_device" | "backend_override" | "precision" | "quantization" | "compile_mode" | "too_long_policy", label: string, options: AdminOption[], hint?: string) => (
+  const selectField = (key: "execution_target" | "gpu_device" | "backend_override" | "precision" | "quantization" | "compile_mode" | "too_long_policy", label: string, options: AdminOption[], hint?: string) => (
     <Field label={label} hint={hint} dirty={isDirty(key)}>
       <select value={settingsForm[key]} onChange={(event) => updateSetting(key, event.target.value)}>
         {!options.some((option) => option.value === settingsForm[key]) ? <option value={settingsForm[key]}>{settingsForm[key] || "—"}</option> : null}
@@ -1177,9 +1216,11 @@ export default function App() {
       <form className="settings-form" onSubmit={(event) => void handleSaveSettings(event)}>
         <PanelError message={panelErrors.settings} onRetry={() => void refreshCore()} />
         <section className="panel" aria-labelledby="settings-runtime">
-          <div className="panel-head"><h2 id="settings-runtime">Model and hardware</h2></div>
+          <div className="panel-head">
+            <h2 id="settings-runtime">Model and hardware</h2>
+            <p className="hint">Global values for every served model; a served model can override them on the Models tab, where the served models and the default model are chosen.</p>
+          </div>
           <div className="form-grid">
-            {selectField("default_model", "Default model", settingsOptions.models, "Used when a request names no model.")}
             {selectField("execution_target", "Target", settingsOptions.execution_targets)}
             {selectField("gpu_device", "GPU", settingsOptions.gpu_devices, "Numbered like nvidia-smi. Switching reloads the model on the new card; the old card keeps the CUDA context (about 0.5 GB) until restart.")}
             {selectField("backend_override", "Backend", settingsOptions.backends)}

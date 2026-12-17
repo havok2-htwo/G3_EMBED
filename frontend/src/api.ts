@@ -5,8 +5,39 @@ export type AdminOption = {
   value: string;
 };
 
+// Settings a served model may override (backend MODEL_OVERRIDE_KEYS); a missing key uses the global value.
+export type ModelOverrideKey =
+  | "execution_target"
+  | "gpu_device"
+  | "backend_override"
+  | "precision"
+  | "quantization"
+  | "compile_mode"
+  | "cuda_graphs"
+  | "warmup_on_load"
+  | "max_seq_length"
+  | "encode_batch_size";
+
+export type LoadedModelEntry = { id: string } & Partial<Record<ModelOverrideKey, string | number | boolean>>;
+
+// One served model's state (runtime.model_states): resident now or not, and why not.
+export type ModelState = {
+  id: string;
+  default: boolean;
+  loaded: boolean;
+  state: "resident" | "loading" | "failed" | "not_downloaded" | "not_loaded" | string;
+  error: string | null;
+  device: string | null;
+  backend: string | null;
+  precision: string | null;
+  quantization: string | null;
+  vram_mb: number | null;
+};
+
 export type AdminSettings = {
   default_model: string;
+  // The models this server serves and loads (only these answer requests), with per-model overrides.
+  loaded_models: LoadedModelEntry[];
   execution_target: string;
   gpu_device: string;
   backend_override: string;
@@ -71,6 +102,7 @@ export type ManagedModel = {
 
 export type RuntimeInfo = {
   loaded_models: Array<Record<string, unknown>>;
+  model_states?: ModelState[];
   last_runtime_error: string | null;
   idle_trim?: {
     idle_trim_seconds: number;
@@ -114,6 +146,7 @@ export type SettingsResponse = {
     quantizations: AdminOption[];
     too_long_policies: AdminOption[];
     compile_modes: AdminOption[];
+    model_override_keys?: ModelOverrideKey[];
   };
   models: ManagedModel[];
   runtime: RuntimeInfo;
