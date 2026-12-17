@@ -1,6 +1,5 @@
 // Adapter: G3 Embed admin API -> shared ServedModelsPanel types (STANDARD.md schema 2, section 4.5). Repo code.
 import type { AdminOption, AdminSettings, ManagedModel, ModelState, SettingsResponse } from "./api";
-import type { PerfSnapshot } from "./PerfPanel";
 import type { DownloadState, ServedCatalogModel, ServedEntry, ServedField, ServedFieldOption, ServedModelState, ServedSaved } from "./ServedModelsPanel";
 
 type Options = SettingsResponse["options"];
@@ -111,9 +110,11 @@ export function embedFields(options: Options, saved: AdminSettings): ServedField
       options: (entry) => {
         const device = String(entry.gpu_device ?? saved.gpu_device ?? "");
         const noBf16 = NO_BF16.test(deviceName(device));
-        return options.precisions.map((option) =>
-          noBf16 && option.value === "bfloat16" ? { value: option.value, label: option.label, disabled: true, note: "no bf16 on this GPU" } : { value: option.value, label: option.label },
-        );
+        // The dtype name as label (bfloat16, float16), like the Precision column and the other three services.
+        return options.precisions.map((option) => {
+          const label = option.value === "auto" ? option.label : option.value;
+          return noBf16 && option.value === "bfloat16" ? { value: option.value, label, disabled: true, note: "no bf16 on this GPU" } : { value: option.value, label };
+        });
       },
       hint: "bfloat16 needs an RTX 30xx or newer card; on an older one the model loads as float16.",
     },
@@ -126,16 +127,4 @@ export function embedFields(options: Options, saved: AdminSettings): ServedField
     { key: "encode_batch_size", label: "GPU batch size", kind: "int", group: "Performance", min: 0, max: 2048, globalValue: saved.encode_batch_size, hint: "0 = automatic." },
     { key: "max_seq_length", label: "Max tokens per text", kind: "int", group: "Limits", min: 0, max: 32768, globalValue: saved.max_seq_length, hint: "0 = the model's own limit." },
   ];
-}
-
-/** Header GPU chip (STANDARD.md 2.4): the cards this service uses, "GPU <n> · <name>"; CPU when none; — before data. */
-export function gpuChipText(snapshot: PerfSnapshot | null): { text: string; title: string } {
-  if (!snapshot) return { text: "—", title: "No performance sample yet" };
-  const cards = snapshot.gpus.filter((gpu) => gpu.used_by_service);
-  if (cards.length === 0) return { text: "CPU", title: "This service uses no GPU" };
-  const names = cards.map((gpu) => {
-    const name = gpu.name.replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
-    return gpu.nvml_index !== null ? `GPU ${gpu.nvml_index} · ${name}` : name;
-  });
-  return { text: names.join(", "), title: names.join(", ") };
 }

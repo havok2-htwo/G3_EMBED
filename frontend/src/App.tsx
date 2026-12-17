@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 
 import {
   AdminOption,
@@ -37,12 +37,14 @@ import {
   saveSettings,
   whoami,
 } from "./api";
+import { AdminHeader, AuthFrame, TabBar, gpuChipText, useHashTab } from "./AdminChrome";
+import type { ChromeTab } from "./AdminChrome";
 import { ApiKeysPanel } from "./ApiKeysPanel";
 import { fmtDateTime, fmtDuration, fmtFixed, fmtMs, fmtNum, fmtRate } from "./format";
 import { PerfPanel, clearPerfHistory, gpuTitle, usePerfFeed, usePerfLatest } from "./PerfPanel";
 import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedModelsPanel";
 import type { ServedEntry } from "./ServedModelsPanel";
-import { catalogFromApi, embedFields, gpuChipText, makeDeviceLabel, savedFromSettings, statesFromRuntime } from "./servedModels";
+import { catalogFromApi, embedFields, makeDeviceLabel, savedFromSettings, statesFromRuntime } from "./servedModels";
 import { CopyButton, ToastHost, toast } from "./Toasts";
 import { useVisiblePolling } from "./usePolling";
 
@@ -67,11 +69,7 @@ const KEYS_BACKGROUND_POLL_MS = 60_000;
 const MIN_PASSWORD_LENGTH = 8;
 const SERVICE_NAME = "G3 Embed";
 const PUBLIC_ROUTES = "POST /embed, POST /v1/embeddings and GET /v1/models";
-
-function tabFromHash(): TabId {
-  const value = window.location.hash.replace(/^#\/?/, "");
-  return TABS.some((tab) => tab.id === value) ? (value as TabId) : "dashboard";
-}
+const TAB_IDS = TABS.map((tab) => tab.id);
 
 const errorText = (error: unknown, fallback: string) => (error instanceof Error && error.message ? error.message : fallback);
 
@@ -298,8 +296,8 @@ export default function App() {
   const [pwBusy, setPwBusy] = useState(false);
   const [pwError, setPwError] = useState("");
 
-  const [activeTab, setActiveTab] = useState<TabId>(tabFromHash);
-  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [activeTabId, selectTab] = useHashTab(TAB_IDS);
+  const activeTab = activeTabId as TabId;
 
   // Server state (all tabs read from here, so a tab switch loses nothing).
   const [savedSettings, setSavedSettings] = useState<AdminSettings | null>(null);
@@ -356,37 +354,6 @@ export default function App() {
   const invalidKeys = (Object.keys(NUMBER_FIELDS) as NumberKey[]).filter((key) => fieldError(key, settingsForm[key]) !== null);
   const defaultModel = saved.default_model;
   const hasDownloadingModels = (managedModels ?? []).some((model) => model.status === "downloading");
-
-  // ---------- tabs ----------
-  useEffect(() => {
-    const handler = () => setActiveTab(tabFromHash());
-    window.addEventListener("hashchange", handler);
-    return () => window.removeEventListener("hashchange", handler);
-  }, []);
-
-  // On phones the tab bar scrolls sideways: keep the selected tab in view.
-  useEffect(() => {
-    tabRefs.current[activeTab]?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [activeTab]);
-
-  function selectTab(tab: TabId, focus = false) {
-    if (window.location.hash !== `#${tab}`) window.location.hash = tab;
-    setActiveTab(tab);
-    if (focus) tabRefs.current[tab]?.focus();
-  }
-
-  function onTabKey(event: KeyboardEvent<HTMLElement>) {
-    const index = TABS.findIndex((tab) => tab.id === activeTab);
-    let next = -1;
-    if (event.key === "ArrowRight") next = (index + 1) % TABS.length;
-    else if (event.key === "ArrowLeft") next = (index - 1 + TABS.length) % TABS.length;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = TABS.length - 1;
-    if (next >= 0) {
-      event.preventDefault();
-      selectTab(TABS[next].id, true);
-    }
-  }
 
   // ---------- session ----------
   const resetState = useCallback(() => {
@@ -843,15 +810,19 @@ export default function App() {
   );
   const modelsChip = servedModelsChip(savedSettings ? servedSaved : null, servedCatalog, servedStates);
   const gpuChip = gpuChipText(perf);
+  const chromeTabs: ChromeTab[] = TABS.map((tab) => ({
+    ...tab,
+    dirty: (tab.id === "settings" && dirtyCount > 0) || (tab.id === "models" && modelsDirty),
+  }));
 
   // ---------- render: pre-login states ----------
   if (authState === "loading") {
     return (
       <>
         <ToastHost />
-        <main className="login-shell">
+        <div className="auth-frame">
           <div className="state" role="status"><span className="spinner" />Loading…</div>
-        </main>
+        </div>
       </>
     );
   }
@@ -860,16 +831,12 @@ export default function App() {
     return (
       <>
         <ToastHost />
-        <main className="login-shell">
-          <section className="panel login-panel">
-            <p className="eyebrow">G3 GPU service · Admin</p>
-            <h1>{SERVICE_NAME}</h1>
-            <div className="banner danger" role="alert">
-              <span>Could not reach the server: {bootError}</span>
-              <button type="button" className="secondary-button small-button" onClick={() => void bootstrap()}>Retry</button>
-            </div>
-          </section>
-        </main>
+        <AuthFrame service={SERVICE_NAME} title={SERVICE_NAME} titleId="boot-title">
+          <div className="banner danger" role="alert">
+            <span>Could not reach the server: {bootError}</span>
+            <button type="button" className="secondary-button small-button" onClick={() => void bootstrap()}>Retry</button>
+          </div>
+        </AuthFrame>
       </>
     );
   }
@@ -878,10 +845,7 @@ export default function App() {
     return (
       <>
         <ToastHost />
-        <main className="login-shell">
-          <section className="panel login-panel" aria-labelledby="login-title">
-            <p className="eyebrow">G3 GPU service · Admin</p>
-            <h1 id="login-title">{SERVICE_NAME}</h1>
+        <AuthFrame service={SERVICE_NAME} title={SERVICE_NAME} titleId="login-title">
             <p className="dim">Log in to manage models, settings and API keys.</p>
             <form className="form-stack" onSubmit={handleLogin}>
               <Field label="Username">
@@ -900,8 +864,7 @@ export default function App() {
                 </button>
               </div>
             </form>
-          </section>
-        </main>
+        </AuthFrame>
       </>
     );
   }
@@ -929,15 +892,11 @@ export default function App() {
     return (
       <>
         <ToastHost />
-        <main className="login-shell">
-          <section className="panel login-panel" aria-labelledby="change-title">
-            <p className="eyebrow">G3 GPU service · Admin</p>
-            <h1 id="change-title">Set a new password</h1>
+        <AuthFrame service={SERVICE_NAME} title="Set a new password" titleId="change-title">
             <p className="dim">Signed in as <strong>{currentUser || "admin"}</strong>. Choose your own password before you continue.</p>
             {passwordForm("Change password")}
             <button type="button" className="ghost-button" onClick={() => void handleLogout()}>Log out</button>
-          </section>
-        </main>
+        </AuthFrame>
       </>
     );
   }
@@ -1425,50 +1384,15 @@ export default function App() {
     <>
       <ToastHost />
       <div className="shell">
-        <header className="app-header">
-          <div className="titles">
-            <p className="eyebrow">G3 GPU service · Admin</p>
-            <h1>{SERVICE_NAME}</h1>
-            <div className="status-strip">
-              {stateBadge}
-              {modelsChip ? (
-                <span className="chip" title={modelsChip.title}><span className="card-label">Models</span><span className="value">{modelsChip.text}</span></span>
-              ) : null}
-              <span className="chip" title={gpuChip.title}>
-                <span className="card-label">GPU</span>
-                <span className="value">{gpuChip.text}</span>
-              </span>
-              <a className="chip" href="#api-keys" onClick={(event) => { event.preventDefault(); selectTab("api-keys"); }}>
-                <span className="card-label">API</span>
-                {apiKeys === null ? <span className="value">—</span> : <span className={`badge ${keyCount > 0 ? "ok" : "warn"}`}>{keyCount > 0 ? "Protected" : "Open"}</span>}
-              </a>
-            </div>
-          </div>
-          <div className="actions">
-            <a className="button-link ghost" href="/docs" target="_blank" rel="noreferrer">API docs</a>
-            <button type="button" className="ghost-button" onClick={() => void handleLogout()}>Log out</button>
-          </div>
-        </header>
-
-        <nav className="tab-bar" role="tablist" aria-label="Sections" onKeyDown={onTabKey}>
-          {TABS.map((tab) => (
-            <button
-              key={tab.id}
-              ref={(element) => { tabRefs.current[tab.id] = element; }}
-              type="button"
-              role="tab"
-              id={`tab-${tab.id}`}
-              className="tab-button"
-              aria-selected={activeTab === tab.id}
-              aria-controls={`panel-${tab.id}`}
-              tabIndex={activeTab === tab.id ? 0 : -1}
-              onClick={() => selectTab(tab.id)}
-            >
-              {tab.label}
-              {(tab.id === "settings" && dirtyCount > 0) || (tab.id === "models" && modelsDirty) ? <span className="tab-dot" aria-label="unsaved changes" /> : null}
-            </button>
-          ))}
-        </nav>
+        <AdminHeader
+          service={SERVICE_NAME}
+          state={stateInfo}
+          models={modelsChip}
+          gpu={gpuChip}
+          apiKeyCount={apiKeys === null ? null : keyCount}
+          onLogout={() => void handleLogout()}
+        />
+        <TabBar tabs={chromeTabs} active={activeTab} onSelect={selectTab} />
 
         <main role="tabpanel" id={`panel-${activeTab}`} aria-labelledby={`tab-${activeTab}`} className="tab-panel">
           {content[activeTab]}
