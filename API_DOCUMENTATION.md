@@ -14,6 +14,11 @@ X-API-Key: g3_embed_...
 
 Returns service status, default model, loaded models, resolved runtime backend/device, detected hardware, and selected settings.
 
+- `served_models`: the configured models (`loaded_models` setting), default first.
+- `loaded_models`: the models resident right now, `[{model_id, backend, device, precision, max_seq_length, ...}]`.
+- `model_states`: per served model `{id, default, loaded, state, error, device, backend, precision, quantization,
+  vram_mb}`; `state` is `resident`, `loading`, `failed`, `not_downloaded` or `not_loaded`.
+
 `media` lets clients discover which media the default model accepts and the current limits (other `/health` fields omitted):
 
 ```json
@@ -297,9 +302,30 @@ HTTP 422
 
 A 500 on a request with media returns only `"detail": "embedding failed"`, without internal error text.
 
+#### Model selection
+
+`model` empty or missing uses the default model; otherwise it must name a served model (`loaded_models`,
+case-insensitive). Any other model is refused and never loaded:
+
+```json
+HTTP 404
+{
+  "error": {
+    "code": "model_not_loaded",
+    "message": "model 'intfloat/multilingual-e5-small' is not loaded on this server",
+    "type": "invalid_request_error",
+    "loaded_models": ["google/embeddinggemma-2"]
+  },
+  "detail": {"error": "model_not_loaded", "message": "...", "loaded_models": ["google/embeddinggemma-2"]}
+}
+```
+
+A served model whose files are not downloaded answers HTTP 503 with code `model_not_ready` in the same shape; requests
+never download. The same applies to `POST /v1/embeddings`, `POST /api/admin/compare` and `POST /api/admin/benchmark`.
+
 ### `GET /v1/models`
 
-OpenAI-compatible model list. Each entry carries `max_model_len` (vLLM's field): the token window `/embed` applies to that model — the native limit of a loaded model, otherwise the catalog limit, capped by the `max_seq_length` setting. Models whose limit is only known after loading leave it out.
+OpenAI-compatible model list of exactly the served models (`loaded_models`), default first. Each entry: `id`, `object`, `created`, `owned_by` (`g3_embed`), `default` (the default model), `loaded` (resident right now; `false` while it loads or after a failed load, the entry stays listed) and `max_model_len` (vLLM's field): the token window `/embed` applies to that model — the native limit of a loaded model, otherwise the catalog limit, capped by the model's `max_seq_length` setting. Models whose limit is only known after loading leave it out.
 
 ### `POST /v1/embeddings`
 
@@ -403,12 +429,22 @@ Runtime status fields (also in `GET /api/admin/system`):
 - `loaded_models[].compile`: `null` with `compile_mode` `off`, else `{"effective", "graphs", "failed_frames", "reason"}`. `effective: false` means dynamo fell back to eager during the load warmup (e.g. Triton cannot build its C helper on Windows) or compile was not applied; `reason` names the first error. The model still works, at eager speed.
 - `loaded_models[].cuda_graphs.memory_mb`: the reserved size of the graphs' private memory pool.
 - `idle_trim`: `{"idle_trim_seconds", "pending", "next_trim_in_seconds", "trims", "last_trim_at", "last_freed_mb"}`.
+- `model_states`: per served model, see `GET /health`.
+
+`options.models` stays the whole catalog (to download and choose), `options.model_override_keys` lists the keys a
+`loaded_models` entry may override.
 
 ### `PUT /api/admin/settings`
 
 Updates settings:
 
-- `default_model`
+- `loaded_models`: the served models, `[{"id": "<catalog id>", ...overrides}]` (a bare id string is an entry without
+  overrides). Catalog ids only, duplicates dropped, order kept, at least one (an empty list keeps the default model).
+  Override keys: `execution_target`, `gpu_device`, `backend_override`, `precision`, `quantization`, `compile_mode`,
+  `cuda_graphs`, `warmup_on_load`, `max_seq_length`, `encode_batch_size`; a missing, `null` or `""` value means
+  "global value". Saving applies it in the background: removed models unload, added ones load, a model whose
+  effective settings changed reloads, the others keep serving (`model_states` shows the progress). Omitted = kept.
+- `default_model` (must be one of `loaded_models`, else the first entry)
 - `execution_target`
 - `gpu_device` (`auto` or `cuda:N`, numbered like nvidia-smi; optional, an omitted value keeps the stored GPU)
 - `backend_override`
@@ -475,7 +511,7 @@ Tier values, measured on an RTX 5090 (EmbeddingGemma 2 bf16, CUDA graphs, `compi
 }
 ```
 
-Preset keys (everything else is dropped): `default_model`, `execution_target`, `gpu_device`, `backend_override`, `precision`, `quantization`, `compile_mode`, `cuda_graphs`, `warmup_on_load`, `batching_enabled`, `batch_wait_time_ms`, `batch_max_texts`, `batch_max_chars`, `encode_batch_size`, `encode_token_batching`, `max_seq_length`, `media_pass_budget_mb`, `max_concurrent_media_requests`, `idle_trim_seconds`. The cache path, the Hugging Face token, `too_long_policy` and the per-request media limits are never stored in a preset.
+Preset keys (everything else is dropped; `loaded_models` is never part of a preset, and a preset's `default_model` applies only when that model is served): `default_model`, `execution_target`, `gpu_device`, `backend_override`, `precision`, `quantization`, `compile_mode`, `cuda_graphs`, `warmup_on_load`, `batching_enabled`, `batch_wait_time_ms`, `batch_max_texts`, `batch_max_chars`, `encode_batch_size`, `encode_token_batching`, `max_seq_length`, `media_pass_budget_mb`, `max_concurrent_media_requests`, `idle_trim_seconds`. The cache path, the Hugging Face token, `too_long_policy` and the per-request media limits are never stored in a preset.
 
 ### `PUT /api/admin/settings/presets/{name}`
 

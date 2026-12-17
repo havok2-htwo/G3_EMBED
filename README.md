@@ -11,7 +11,8 @@ It serves the public embedding API, OpenAPI docs, landing page, and protected ad
 - `GET /health` with runtime and hardware status
 - Admin dashboard at `/admin`, protected by username/password login
 - Admin-managed client API keys for public endpoints
-- Model dropdown and cache manager
+- Served models chosen by the admin (`loaded_models`, several at once, each with its own device/precision/...),
+  plus a cache manager; requests never load or download a model
 - Dynamic batching by `(model_id, backend, target, precision)`
 - Hybrid runtime selection:
   - `auto`: PyTorch CUDA -> OpenVINO NPU -> OpenVINO GPU -> PyTorch XPU -> CPU
@@ -39,6 +40,40 @@ The v1 model catalog is intentionally curated:
 Embeddings are normalized. Prompts are only added when a request sets `input_type` (see [Query and Document Prompts](#query-and-document-prompts)).
 
 Switching models changes the vector space (and usually the dimension). Re-embed stored vectors after switching; vectors from different models must not be mixed.
+
+### Served models (`loaded_models`)
+
+Only the server decides which models are loaded. The setting `loaded_models` lists the served models in order, each
+`{"id": "<catalog id>", ...overrides}`; `default_model` is one of them (else the first). Set them on the dashboard's
+Models tab ("Served models": Served checkbox for downloaded models, one Default, an override editor per model, and
+the state resident / loading / failed / not downloaded with device and VRAM) or with `PUT /api/admin/settings`.
+
+- **Requests:** `model` empty or missing = the default model; a served id (case-insensitive) = that model; anything
+  else (another catalog model, any Hugging Face id) = HTTP 404 `model_not_loaded` with the served ids. No request
+  ever loads an unconfigured model or downloads anything: loads use local files only, and a served model that is not
+  downloaded answers HTTP 503 `model_not_ready`. A served model that is not resident (idle, failed, still loading)
+  is loaded on demand.
+- **Listing:** `GET /v1/models` lists exactly the served models, default first, with `default` and `loaded`
+  (resident right now). `/health` adds `served_models`; `loaded_models` there stays the resident list.
+- **Per-model overrides** (`MODEL_OVERRIDE_KEYS`): `execution_target`, `gpu_device`, `backend_override`,
+  `precision`, `quantization`, `compile_mode`, `cuda_graphs`, `warmup_on_load`, `max_seq_length`,
+  `encode_batch_size`. A missing key uses the global value from Settings. Example, the old and the new model side by
+  side during a migration, the second one on the second card:
+
+  ```json
+  "loaded_models": [
+    {"id": "google/embeddinggemma-2"},
+    {"id": "Qwen/Qwen3-Embedding-0.6B", "gpu_device": "cuda:1", "precision": "float16", "encode_batch_size": 1}
+  ]
+  ```
+
+  Everything else (batching queue, media limits, idle trim, cache path, token, auth) is service-wide.
+- **Applying:** saving starts a background apply: models removed from the list are unloaded (only their memory is
+  released), added ones are loaded, and an entry whose effective settings changed (its own overrides or a global
+  value it does not override) is reloaded; the other models keep serving. Startup loads every entry, default first,
+  one after another; a model that is missing or fails is logged and reported, the others still load.
+- **Migration:** a settings file without `loaded_models` serves `[{"id": <its default_model>}]`, i.e. exactly what
+  it served before. Presets never set `loaded_models`; a preset's `default_model` applies only to a served model.
 
 ## Quick Start
 
