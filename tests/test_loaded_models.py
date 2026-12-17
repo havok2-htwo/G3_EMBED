@@ -212,6 +212,15 @@ def test_per_model_overrides_reach_the_load(client, device_aware_choice, setting
     assert states[E5]["device"] == "cuda:1" and states[E5]["precision"] == "float16" and states[E5]["loaded"]
 
 
+def test_a_request_snapshot_from_before_an_override_change_uses_the_new_overrides(settings):
+    settings(loaded_models=[{"id": GEMMA}, {"id": E5, "precision": "float16", "gpu_device": "cuda:1"}])
+    snapshot = dict(current_settings)  # what a request took on arrival (embed_texts_for_request)
+    settings(loaded_models=[{"id": GEMMA}, {"id": E5, "precision": "float32"}])
+    key, _, effective = runtime.build_runtime_key(E5, snapshot)
+    assert key.precision == "float32" and effective["gpu_device"] == "auto"
+    assert key == runtime.build_runtime_key(E5)[0]
+
+
 def test_override_keys_are_the_documented_ones():
     assert set(MODEL_OVERRIDE_KEYS) >= {"precision", "gpu_device", "quantization", "compile_mode", "cuda_graphs"}
     assert not {"huggingface_token", "model_cache_path", "batching_enabled"} & set(MODEL_OVERRIDE_KEYS)

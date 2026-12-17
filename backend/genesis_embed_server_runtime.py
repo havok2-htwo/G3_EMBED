@@ -921,8 +921,12 @@ def build_runtime_key(model_id: str, settings: dict[str, Any] | None = None) -> 
     normalized_model_id = resolve_served_model(model_id)
     with settings_lock:
         settings_snapshot = dict(current_settings)
+        loaded_models = settings_snapshot.get("loaded_models")
     if settings:
         settings_snapshot.update(settings)
+    # The model's overrides always come from the current loaded_models: a request snapshot taken before an admin
+    # changed them would otherwise load the old variant again and evict the new one.
+    settings_snapshot["loaded_models"] = loaded_models
     settings_snapshot = apply_model_overrides(settings_snapshot, normalized_model_id)
 
     choice = resolve_runtime_choice(settings_snapshot)
