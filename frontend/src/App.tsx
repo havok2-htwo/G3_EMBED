@@ -6,7 +6,6 @@ import {
   ApiKeyInfo,
   BenchmarkResponse,
   CompareResponse,
-  LoadedModelEntry,
   ManagedModel,
   MediaCounts,
   QueueResponse,
@@ -39,9 +38,11 @@ import {
   whoami,
 } from "./api";
 import { ApiKeysPanel } from "./ApiKeysPanel";
-import { fmtDateTime, fmtDuration, fmtFixed, fmtGb, fmtMs, fmtNum, fmtRate } from "./format";
+import { fmtDateTime, fmtDuration, fmtFixed, fmtMs, fmtNum, fmtRate } from "./format";
 import { PerfPanel, clearPerfHistory, gpuTitle, usePerfFeed, usePerfLatest } from "./PerfPanel";
-import { ServedModelsPanel } from "./LegacyServedModelsPanel"; // replaced by the shared ServedModelsPanel when the Models tab is rewired
+import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedModelsPanel";
+import type { ServedEntry } from "./ServedModelsPanel";
+import { catalogFromApi, embedFields, gpuChipText, makeDeviceLabel, savedFromSettings, statesFromRuntime } from "./servedModels";
 import { CopyButton, ToastHost, toast } from "./Toasts";
 import { useVisiblePolling } from "./usePolling";
 
@@ -224,20 +225,6 @@ function optionLabel(options: AdminOption[], value: string | null | undefined) {
   return options.find((option) => option.value === value)?.label || value;
 }
 
-function modelSize(model: ManagedModel) {
-  if (model.size_on_disk_gb != null) return fmtGb(model.size_on_disk_gb);
-  if (model.approx_size_gb != null) return `~${fmtGb(model.approx_size_gb)}`;
-  return "—";
-}
-
-function modelStatusBadge(status: string) {
-  if (status === "ready") return <span className="badge ok">Cached</span>;
-  if (status === "downloading") return <span className="badge warn">Downloading</span>;
-  if (status === "partial") return <span className="badge warn">Partial</span>;
-  if (status === "error") return <span className="badge danger">Failed</span>;
-  return <span className="badge plain">Not downloaded</span>;
-}
-
 function mediaCounts(media: MediaCounts) {
   const parts: string[] = [];
   if (media.images) parts.push(`${fmtNum(media.images)} img`);
@@ -342,6 +329,7 @@ export default function App() {
 
   const [modelBusy, setModelBusy] = useState<{ id: string; kind: "download" | "delete" } | null>(null);
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
+  const [modelsDirty, setModelsDirty] = useState(false);
 
   // "" = follow the saved default model.
   const [compareModel, setCompareModel] = useState("");
@@ -375,6 +363,11 @@ export default function App() {
     window.addEventListener("hashchange", handler);
     return () => window.removeEventListener("hashchange", handler);
   }, []);
+
+  // On phones the tab bar scrolls sideways: keep the selected tab in view.
+  useEffect(() => {
+    tabRefs.current[activeTab]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeTab]);
 
   function selectTab(tab: TabId, focus = false) {
     if (window.location.hash !== `#${tab}`) window.location.hash = tab;
@@ -736,18 +729,19 @@ export default function App() {
   // ---------- model actions ----------
   const [servedBusy, setServedBusy] = useState(false);
 
-  async function handleApplyServedModels(entries: LoadedModelEntry[], defaultModel: string) {
+  async function handleApplyServedModels(entries: ServedEntry[], defaultModel: string) {
     setServedBusy(true);
     try {
       // Only these two fields: every other setting keeps its saved value.
-      const response = await saveSettings({ loaded_models: entries, default_model: defaultModel });
+      const response = await saveSettings({ loaded_models: entries as AdminSettings["loaded_models"], default_model: defaultModel });
       applySettingsResponse(response, false);
       const savedIds = response.settings.loaded_models.map((entry) => entry.id);
       const dropped = entries.map((entry) => entry.id).filter((id) => !savedIds.includes(id));
       if (dropped.length > 0) toast.warn(`Saved. The server dropped: ${dropped.join(", ")}.`);
-      else toast.ok("Served models saved. Loading and unloading runs in the background; the state column follows.");
+      else toast.ok("Saved. Added models load, removed ones unload and changed ones reload in the background; the others keep serving.");
     } catch (error) {
       if (!handleAuthError(error)) toast.error(`Could not save the served models: ${errorText(error, "request failed")}`);
+      throw error; // keeps the draft: the panel adopts the server value only after a successful save
     } finally {
       setServedBusy(false);
     }
@@ -759,7 +753,10 @@ export default function App() {
     setModelsRefreshing(false);
   }
 
-  async function handleDownloadModel(model: ManagedModel) {
+  const modelById = (id: string): ManagedModel | { id: string; label: string } => managedModels?.find((model) => model.id === id) ?? { id, label: id };
+
+  async function handleDownloadModel(id: string) {
+    const model = modelById(id);
     setModelBusy({ id: model.id, kind: "download" });
     try {
       const response = await downloadModel(model.id);
@@ -772,11 +769,9 @@ export default function App() {
     }
   }
 
-  async function handleDeleteModel(model: ManagedModel) {
-    const served = saved.loaded_models.some((entry) => entry.id === model.id)
-      ? "\n\nIt is a served model: it stays loaded until it is unloaded, and cannot be loaded again until it is downloaded again."
-      : "";
-    if (!window.confirm(`Delete cached model "${model.id}"?\n\nIt must be downloaded again before it can be loaded.${served}`)) return;
+  // ServedModelsPanel asks for confirmation and offers Delete only for models that are not loaded.
+  async function handleDeleteModel(id: string) {
+    const model = modelById(id);
     setModelBusy({ id: model.id, kind: "delete" });
     try {
       const response = await deleteModel(model.id);
@@ -830,18 +825,24 @@ export default function App() {
   const serviceGpus = (perf?.gpus ?? []).filter((gpu) => gpu.used_by_service);
   const loadedModels = (runtime?.loaded_models ?? []) as LoadedModel[];
   const lastError = runtime?.last_runtime_error ?? null;
-  const defaultLoaded = loadedModels.some((model) => model.model_id === defaultModel);
   const history = (stats?.history ?? []) as HistoryEntry[];
   const keyCount = apiKeys?.length ?? 0;
   const modelLabel = optionLabel(settingsOptions.models, defaultModel);
 
-  let stateBadge: ReactNode = <span className="badge warn">Loading</span>;
-  if (runtime) {
-    if (lastError && loadedModels.length === 0) stateBadge = <span className="badge danger" title={lastError}>Error</span>;
-    else if (defaultLoaded) stateBadge = <span className="badge ok">Ready</span>;
-    else if (loadedModels.length > 0) stateBadge = <span className="badge ok" title="Another model is loaded; the default loads on first use.">Ready</span>;
-    else stateBadge = <span className="badge plain">Idle · model unloaded</span>;
-  }
+  // Served models in the shared panel's terms (STANDARD.md schema 2, section 4.5).
+  const deviceLabel = makeDeviceLabel(settingsOptions);
+  const servedCatalog = catalogFromApi(managedModels, settingsOptions);
+  const servedSaved = savedFromSettings(saved);
+  const servedStates = statesFromRuntime(runtime?.model_states, deviceLabel);
+  const servedFields = embedFields(settingsOptions, saved);
+  const stateInfo = servedStateBadge(runtime && savedSettings ? servedStates : null);
+  const stateBadge = (
+    <span className={`badge ${stateInfo.tone}`} title={stateInfo.title}>
+      {stateInfo.label}
+    </span>
+  );
+  const modelsChip = servedModelsChip(savedSettings ? servedSaved : null, servedCatalog, servedStates);
+  const gpuChip = gpuChipText(perf);
 
   // ---------- render: pre-login states ----------
   if (authState === "loading") {
@@ -1077,67 +1078,38 @@ export default function App() {
   const cachePathDirty = settingsForm.model_cache_path !== saved.model_cache_path;
   const models = (
     <>
-    <ServedModelsPanel
-      saved={saved}
-      catalog={managedModels}
-      options={settingsOptions}
-      states={runtime?.model_states ?? []}
-      busy={servedBusy}
-      onApply={handleApplyServedModels}
-    />
-    <section className="panel" aria-labelledby="models-title">
-      <div className="panel-head">
-        <h2 id="models-title">Model cache</h2>
-        <button type="button" className="secondary-button" onClick={() => void handleRefreshModels()} disabled={modelsRefreshing} aria-busy={modelsRefreshing}>
-          {modelsRefreshing ? "Refreshing…" : "Refresh"}
-        </button>
-        <p className="hint">
-          Download or remove supported models in the saved cache path <span className="mono">{saved.model_cache_path || "(Hugging Face default)"}</span>.
-          Downloads use the saved Hugging Face token.
-        </p>
-      </div>
-      {cachePathDirty ? <div className="banner warn">The cache path has unsaved changes in Settings. This list shows the saved path until you save.</div> : null}
       <PanelError message={panelErrors.settings} onRetry={() => void refreshCore()} />
-      <div className="table-wrap">
-        <table>
-          <thead>
-            <tr><th>Model</th><th>Tier</th><th className="num">Size</th><th>Status</th><th>Path</th><th className="actions"><span className="sr-only">Actions</span></th></tr>
-          </thead>
-          <tbody>
-            {managedModels === null ? <tr><td colSpan={6} className="empty"><span className="spinner" /> Loading…</td></tr> : null}
-            {managedModels !== null && managedModels.length === 0 ? <tr><td colSpan={6} className="empty">No supported models found.</td></tr> : null}
-            {(managedModels ?? []).map((model) => {
-              const busy = modelBusy?.id === model.id;
-              const downloading = model.status === "downloading";
-              return (
-                <tr key={model.id}>
-                  <td className="wrap model-cell">
-                    <strong>{model.label}</strong>{model.id === defaultModel ? <span className="badge accent inline-badge">Default</span> : null}
-                    <div className="mono dim">{model.id}</div>
-                    {model.notes ? <div className="hint">{model.notes}</div> : null}
-                  </td>
-                  <td>{model.tier || "—"}</td>
-                  <td className="num">{modelSize(model)}</td>
-                  <td>
-                    {modelStatusBadge(model.status)}
-                    {model.error ? <div className="field-error">{model.error}</div> : null}
-                  </td>
-                  <td className="wrap"><span className="mono dim">{model.local_path || model.cache_path || model.storage_root || "—"}</span></td>
-                  <td className="actions">
-                    <button type="button" className="secondary-button" onClick={() => void handleDownloadModel(model)} disabled={downloading || busy} aria-busy={busy && modelBusy?.kind === "download"}>
-                      {downloading ? "Downloading…" : busy && modelBusy?.kind === "download" ? "Starting…" : model.status === "ready" ? "Download again" : "Download"}
-                    </button>
-                    <button type="button" className="danger-button" onClick={() => void handleDeleteModel(model)} disabled={!model.cache_path || downloading || busy} aria-busy={busy && modelBusy?.kind === "delete"}>
-                      {busy && modelBusy?.kind === "delete" ? "Deleting…" : "Delete"}
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-    </section>
+      <ServedModelsPanel
+        intro={
+          <>
+            <p>
+              Loaded models stay in memory and answer requests; a request for any other model gets HTTP 404 and loads nothing.
+              The default model answers requests that name no model. Saving applies at once: added models load, removed ones
+              unload, a model whose overrides changed reloads, the others keep serving.
+            </p>
+            <p>
+              Downloads go to the saved cache path <span className="mono">{saved.model_cache_path || "(Hugging Face default)"}</span> and use
+              the saved Hugging Face token.
+            </p>
+            {cachePathDirty ? (
+              <div className="banner warn">The cache path has unsaved changes in Settings. This list shows the saved path until you save.</div>
+            ) : null}
+          </>
+        }
+        catalog={servedCatalog}
+        saved={servedSaved}
+        states={servedStates}
+        fields={servedFields}
+        deviceLabel={deviceLabel}
+        busy={servedBusy}
+        actionBusy={modelBusy}
+        onApply={handleApplyServedModels}
+        onDownload={(id) => void handleDownloadModel(id)}
+        onDelete={(id) => void handleDeleteModel(id)}
+        onRefresh={() => void handleRefreshModels()}
+        refreshing={modelsRefreshing}
+        onDirtyChange={setModelsDirty}
+      />
     </>
   );
 
@@ -1441,7 +1413,7 @@ export default function App() {
   const content: Record<TabId, ReactNode> = {
     dashboard,
     playground,
-    models,
+    models: null, // always mounted below, so unsaved served-model edits survive tab switches (Models tab dot)
     settings: settingsTab,
     benchmark,
     history: historyTab,
@@ -1459,12 +1431,14 @@ export default function App() {
             <h1>{SERVICE_NAME}</h1>
             <div className="status-strip">
               {stateBadge}
-              <span className="chip" title={defaultModel}><span className="card-label">Model</span><span className="value">{defaultModel || "None"}</span></span>
-              <span className="chip" title={serviceGpus.map(gpuTitle).join(", ")}>
+              {modelsChip ? (
+                <span className="chip" title={modelsChip.title}><span className="card-label">Models</span><span className="value">{modelsChip.text}</span></span>
+              ) : null}
+              <span className="chip" title={gpuChip.title}>
                 <span className="card-label">GPU</span>
-                <span className="value">{perf ? (serviceGpus.length ? serviceGpus.map(gpuTitle).join(", ") : "CPU") : "—"}</span>
+                <span className="value">{gpuChip.text}</span>
               </span>
-              <a className="chip chip-link" href="#api-keys" onClick={(event) => { event.preventDefault(); selectTab("api-keys"); }}>
+              <a className="chip" href="#api-keys" onClick={(event) => { event.preventDefault(); selectTab("api-keys"); }}>
                 <span className="card-label">API</span>
                 {apiKeys === null ? <span className="value">—</span> : <span className={`badge ${keyCount > 0 ? "ok" : "warn"}`}>{keyCount > 0 ? "Protected" : "Open"}</span>}
               </a>
@@ -1491,14 +1465,15 @@ export default function App() {
               onClick={() => selectTab(tab.id)}
             >
               {tab.label}
-              {tab.id === "settings" && dirtyCount > 0 ? <span className="tab-dot" aria-label="unsaved changes" /> : null}
+              {(tab.id === "settings" && dirtyCount > 0) || (tab.id === "models" && modelsDirty) ? <span className="tab-dot" aria-label="unsaved changes" /> : null}
             </button>
           ))}
         </nav>
 
         <main role="tabpanel" id={`panel-${activeTab}`} aria-labelledby={`tab-${activeTab}`} className="tab-panel">
           {content[activeTab]}
-          <div hidden={activeTab !== "api-keys"}>{apiKeysTab}</div>
+          <div className="tab-stack" hidden={activeTab !== "models"}>{models}</div>
+          <div className="tab-stack" hidden={activeTab !== "api-keys"}>{apiKeysTab}</div>
         </main>
       </div>
     </>

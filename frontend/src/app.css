@@ -12,13 +12,19 @@
   place-items: center;
   padding: var(--sp-6) var(--sp-4);
 }
-.login-panel { width: min(420px, 100%); }
+.login-panel { width: min(440px, 100%); }
 .form-stack { position: relative; display: grid; gap: var(--sp-4); }
 
-/* ---------- header ---------- */
-.app-header .titles { min-width: 0; }
-.tab-panel { display: grid; gap: var(--sp-5); min-width: 0; }
+/* ---------- header + tab panel (STANDARD.md schema 2, sections 3 and 6) ---------- */
+/* Overflow fix: the header chips and the tab bar must not widen the .shell grid track (456 px page at 390 px). */
+.shell > * { min-width: 0; }
+.app-header .titles { min-width: 0; max-width: 100%; }
+.status-strip { min-width: 0; max-width: 100%; }
+.panel-actions { margin-left: auto; }
+.tab-panel { display: grid; gap: var(--sp-5); align-content: start; min-width: 0; }
 .tab-panel > [hidden] { display: none; }
+/* Tabs that stay mounted while hidden (Models keeps its unsaved draft, API keys a new key). */
+.tab-stack { display: grid; gap: var(--sp-5); align-content: start; min-width: 0; }
 .tab-button { position: relative; }
 .tab-button .tab-dot { margin-left: var(--sp-1); }
 
@@ -105,7 +111,6 @@
 
 td.wrap { overflow-wrap: anywhere; min-width: 160px; }
 td.nowrap { white-space: nowrap; }
-.model-cell .mono { font-size: var(--fs-xs); }
 .status-cell { min-width: 120px; }
 .status-cell .field-error {
   max-width: 320px;
