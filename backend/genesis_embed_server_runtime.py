@@ -743,9 +743,11 @@ def unload_model(model_id: str) -> int:
     _model_states.pop(model_id, None)
     if not entries:
         return 0
-    for entry in entries:
-        with entry["encode_lock"]:
+    for lock in [entry["encode_lock"] for entry in entries]:
+        with lock:
             pass
+    # The last reference: a loaded model sits in reference cycles (patched bound methods, CUDA graph runner),
+    # so only gc.collect() below frees it, and only if nothing here still points at it.
     del entries
     # gc + empty_cache only return memory nobody references any more: the other models keep theirs.
     _release_cuda_cache()

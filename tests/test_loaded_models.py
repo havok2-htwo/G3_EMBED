@@ -5,7 +5,10 @@ apply (load added, unload removed, reload only a changed entry). Fake model, no 
 """
 from __future__ import annotations
 
+import gc
 import json
+import threading
+import weakref
 
 import pytest
 
@@ -254,13 +257,39 @@ def test_apply_reports_a_failing_model_and_loads_the_others(device_aware_choice,
     assert states[E5]["state"] == "failed" and not states[E5]["loaded"] and states[GEMMA]["loaded"]
 
 
-def test_unload_releases_only_that_model(device_aware_choice, settings, monkeypatch):
+class _CyclicModel:
+    """Stands in for a loaded model: the real preprocess patch puts it in a reference cycle, so only gc frees it."""
+
+    def preprocess(self, *args):
+        return args
+
+
+def test_unload_frees_that_model_before_releasing_the_cache(settings, monkeypatch):
     settings(loaded_models=[GEMMA, E5])
-    runtime.apply_loaded_models()
-    released = []
-    monkeypatch.setattr(runtime, "_release_cuda_cache", lambda: released.append(True))
-    assert runtime.unload_model(E5) == 1
-    assert resident() == [GEMMA] and released == [True]
+    models = {}
+    for model_id in (GEMMA, E5):
+        model = _CyclicModel()
+        runtime._serialize_preprocess(model, threading.RLock())
+        models[model_id] = weakref.ref(model)
+        key = runtime.RuntimeKey(model_id, "pytorch", "cuda:0", "auto", "off")
+        runtime._model_cache[key] = {"model": model, "encode_lock": threading.Lock()}
+    del model
+    # gc.collect + empty_cache only hand back memory nobody references: at that moment the unloaded model must be
+    # garbage already, the other one must still be alive.
+    seen = []
+
+    def release():
+        gc.collect()
+        seen.append((models[E5]() is None, models[GEMMA]() is None))
+
+    monkeypatch.setattr(runtime, "_release_cuda_cache", release)
+    gc.disable()  # no automatic collection may hide a leftover reference
+    try:
+        assert runtime.unload_model(E5) == 1
+    finally:
+        gc.enable()
+    assert seen == [(True, False)]
+    assert resident() == [GEMMA]
     assert runtime.unload_model(E5) == 0
 
 
