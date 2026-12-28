@@ -17,5 +17,8 @@ docker-compose*.yml
 .env
 .env.*
 !.env.example
+# certificates and private keys never belong into an image (**/ = in every folder)
+**/*.key
+**/*.pem
 .vscode/
 .idea/
