@@ -113,11 +113,35 @@ docker compose up -d --build
 
 The image uses the same PyTorch build as the native install (torch 2.11.0 + torchvision 0.26.0, CUDA 12.8 wheels; the host driver comes from the NVIDIA Container Toolkit), so the first start applies the `24GB VRAM` preset and runs EmbeddingGemma 2 in bf16 with CUDA graphs on the GPU. OpenVINO stays installed for the CPU/Intel targets. `docker-compose.yml` reserves the NVIDIA GPU like the other G3 services, publishes port `8777`, keeps models in the `embed_models` volume (`/app/models`) and settings, keys and logs in `embed_logs` (`/app/logs`), and checks `/health` (start period 300 s for load, warmup and graph capture). The image ships no models; download them from the dashboard (Models).
 
+HTTPS in Docker: put `G3_TLS_ENABLED=1` and `G3_TLS_NAMES=<IP or name of the Docker host>` into `.env` and publish the port with the commented `9777:9777` line in `docker-compose.yml` (same number inside and outside, `GET /v1/tls` reports the inner one). The certificate lives in the `embed_logs` volume and survives a new container; see [HTTPS Access](#https-access-optional).
+
 CPU-only host: remove the `deploy:` block from `docker-compose.yml` and build with the CPU wheels (much smaller image):
 
 ```bash
 TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu docker compose up -d --build
 ```
+
+## HTTPS Access (optional)
+
+Off by default. With `G3_TLS_ENABLED=1` the server also listens on `https://<host>:9777` with the same API, streaming and API keys (TLS 1.2 or newer, HTTP/1.1). The HTTP port `8777` stays as it is.
+
+| Variable | Meaning |
+| --- | --- |
+| `G3_TLS_ENABLED` | `1` switches the HTTPS port on |
+| `G3_TLS_PORT` | HTTPS port (default `9777`, HTTP port + 1000) |
+| `G3_TLS_HOST` | listen address (default as for HTTP, `0.0.0.0`) |
+| `G3_TLS_NAMES` | IPs and host names clients use, comma-separated, for a new certificate, e.g. `192.0.2.10,embed.example`. Default: this machine's host name and primary IP. Set it when the machine has several networks and always in Docker |
+| `G3_TLS_DIR` | directory of the generated files (default `logs/tls`) |
+| `G3_TLS_CERT_FILE`, `G3_TLS_KEY_FILE`, `G3_TLS_CA_FILE` | own certificate (with chain), its unencrypted key, and the CA to report to clients (PEM). Nothing is generated then |
+
+These are environment variables of the server process: set them in the shell before `start.bat` / `start.sh`, in the systemd unit (`Environment=` or `EnvironmentFile=`) or in Docker's `.env`. The server does not read `.env` itself.
+
+- The first start creates a CA of its own and a server certificate for 5 years (`server.key`, `server.pem`, `ca.pem`). The CA's key is never written, so nobody can issue further certificates with it. Back up `logs/tls` like a password.
+- Later starts use the same files. They are never replaced or renewed on their own, because clients pin the certificate; from 60 days before the end the log warns. For a new certificate (other names, new term) stop the server, delete the directory, start again, and make the clients trust the new one.
+- Clients get port, fingerprint and CA from `GET /v1/tls` (see `API_DOCUMENTATION.md`). The log line `[G3_TLS] HTTPS on ...` shows the fingerprint too: compare it once, the answer over plain HTTP could be forged on the way.
+- When HTTPS cannot start (port in use, unreadable certificate), the HTTP port still runs. The log says `[G3_TLS] ERROR: HTTPS is NOT available`, and `GET /v1/tls` shows `enabled: false` with an `error` code.
+- Behind a gateway (G3 Bridge, Caddy, nginx) nothing changes: it keeps using the HTTP port. Do not pass `/v1/tls` on, its port belongs to this machine and not to the gateway.
+- Admin dashboard: use one of the two addresses per browser. After a login over HTTPS browsers refuse the session cookie of the HTTP address on the same host until you log out there.
 
 ## Admin Login and Client API Keys
 
@@ -155,6 +179,7 @@ Image, audio and video inputs are objects in the same list (see [Image, Audio an
 - `backend/genesis_embed_server_batching.py`: dynamic batching worker
 - `backend/genesis_embed_server_hardware.py`: CUDA, XPU, OpenVINO, NPU/iGPU detection
 - `backend/genesis_embed_server_model_manager.py`: Hugging Face cache status/download/delete
+- `backend/g3_tls.py`: optional HTTPS port, its certificate and `GET /v1/tls`
 - `frontend/src/App.tsx`: admin dashboard and Embedding Lab
 - `tests/`: pytest suite (CPU only by default; see [Tests](#tests))
 
@@ -389,7 +414,7 @@ prints one hash per file.
 - `frontend/src/ServedModelsPanel.tsx` + `frontend/src/served-models.css`: the Models page core (download, delete,
   Loaded/Default, per-model overrides, apply bar) and the header helpers `servedStateBadge` / `servedModelsChip`;
   each repo maps its API into the component's types with a small adapter in repo code
-- backend `g3_gpu.py`
+- backend `g3_gpu.py`, `g3_load.py`, `g3_tls.py`
 
 ## Tests
 

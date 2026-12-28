@@ -5,6 +5,10 @@ __pycache__/
 .tmp/
 logs/*.json
 logs/*.jsonl
+# Certificate and private key of the optional HTTPS port
+logs/tls/
+*.key
+*.pem
 models/
 frontend/node_modules/
 frontend/dist/

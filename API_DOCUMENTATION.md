@@ -359,6 +359,25 @@ answered from memory. `?history=1` adds `history`.
   card (all processes) sampled once per second; empty without NVML.
 - `history`: 15 minutes in 90 buckets of 10 s, oldest first, empty buckets as zeros; `others_busy` excludes the caller.
 
+### `GET /v1/tls`
+
+HTTPS access of this service (shared G3 module, schema 1). Needs no API key, holds public data only,
+`Cache-Control: no-store`. On both ports the same answer:
+
+```json
+{"schema": 1, "enabled": true, "port": 9777, "cert_sha256": "<64 lower-case hex digits>",
+ "not_after": "2031-12-28T00:00:00Z", "ca_pem": "-----BEGIN CERTIFICATE-----\n..."}
+```
+
+- `port`: HTTPS port on the same host, with the same routes and API keys. `cert_sha256`: SHA-256 of the server
+  certificate (DER). `ca_pem`: the CA to trust for this service only; `null` for an own certificate without
+  `G3_TLS_CA_FILE` (use the system's CAs or the fingerprint then).
+- Switched off: `{"schema": 1, "enabled": false}`. Switched on but not running: the same plus `error`, one of
+  `config_error`, `certificate_error`, `cryptography_missing`, `port_unavailable`, `listener_stopped`, `no_lifespan`,
+  `internal_error`; the reason is in the server log.
+- Servers before this version answer 404: treat it like switched off.
+- Ask only a service you address directly. Behind a gateway the port is not the gateway's.
+
 ### `POST /v1/embeddings`
 
 OpenAI-compatible embedding route.

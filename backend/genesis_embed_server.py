@@ -7,17 +7,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Union
 
-import uvicorn
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .g3_load import install_load_meter
+from .g3_tls import add_tls_route, run_server
 from .genesis_embed_server_admin import create_admin_api
 from .genesis_embed_server_auth import authorize_api_request, get_auth_store
 from .genesis_embed_server_api import RequestBodyLimitMiddleware, create_api, request_validation_exception_handler
 from .genesis_embed_server_batching import EmbedBatchManager
-from .genesis_embed_server_globals import current_settings
+from .genesis_embed_server_globals import LOGS_DIR, current_settings
 from .genesis_embed_server_runtime import apply_loaded_models, encode_texts
 from .genesis_embed_server_presets import FIRST_START_PRESET, load_settings_or_first_start_preset
 
@@ -107,6 +107,8 @@ install_load_meter(
     authorize=authorize_api_request,
     queue_probe=_embed_queue_depth,
 )
+# GET /v1/tls (shared G3 TLS access, schema 1): the optional HTTPS port and its certificate. No key: public data only.
+add_tls_route(app)
 
 
 def _frontend_index_response() -> Union[HTMLResponse, FileResponse]:
@@ -268,4 +270,5 @@ if __name__ == "__main__":
     print("Open: http://127.0.0.1:8777/", file=sys.stderr)
     print("Admin: http://127.0.0.1:8777/admin", file=sys.stderr)
     print("API: POST http://127.0.0.1:8777/embed", file=sys.stderr)
-    uvicorn.run(app, host=DEFAULT_HOST, port=DEFAULT_PORT)
+    # uvicorn.run, plus the HTTPS port when G3_TLS_ENABLED is set (off by default).
+    run_server(app, service="embed", host=DEFAULT_HOST, port=DEFAULT_PORT, tls_dir=LOGS_DIR / "tls")
