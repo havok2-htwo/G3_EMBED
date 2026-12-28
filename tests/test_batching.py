@@ -191,9 +191,12 @@ def test_waiting_worker_keeps_nothing_of_the_last_batch(manager_factory, fails):
         await manager.start()
         await asyncio.gather(ask("a"), ask("bb"))
         await asyncio.sleep(0.1)
-        gc.collect()
         left = [ref() for ref in kept]
         await manager.stop()
         return left
 
-    assert _run(scenario()) == [None, None]
+    gc.disable()  # free at once, not when Python cleans up some time
+    try:
+        assert _run(scenario()) == [None, None]
+    finally:
+        gc.enable()

@@ -92,7 +92,10 @@ class EmbedBatchManager:
         await self._queue.put(request)
         with batch_state_lock:
             batch_runtime_state["queue_size"] = self.queue_depth()
-        return await future
+        try:
+            return await future
+        finally:
+            request = future = None  # an error keeps this frame and is kept by the future: a circle, with the texts in it
 
     def queue_depth(self) -> int:
         """Requests waiting for the batch worker (the batch being encoded is not counted)."""
@@ -220,6 +223,8 @@ class EmbedBatchManager:
             for request in group:
                 if not request.future.done():
                     request.future.set_exception(exc)
+        # An error keeps this frame alive: it must not hold the requests, whose futures hold the error.
+        request = group = all_texts = spans = combined = sliced = None
 
         duration_ms = round((time.perf_counter() - started) * 1000, 3)
         completed_at = datetime.now(timezone.utc).isoformat()
