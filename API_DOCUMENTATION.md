@@ -471,7 +471,7 @@ Clears the current browser session.
 
 ### `GET /api/admin/api-keys`
 
-Returns metadata for configured client API keys.
+Returns metadata for configured client API keys. `usage.last_used_at` is the day of the last use (`2026-12-28`, time zone of the server) or `null`, never the time.
 
 ### `POST /api/admin/api-keys`
 

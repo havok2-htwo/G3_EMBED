@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime
 
 import pytest
 from fastapi import FastAPI
@@ -111,6 +112,34 @@ def test_writes_are_atomic_and_usage_is_flushed_later(store, monkeypatch):
     saved = json.loads(store.secrets_path.read_text(encoding="utf-8"))
     assert saved["api_keys"][created["id"]]["usage"]["total_items_processed"] == 5
     assert not list(store.logs_dir.glob("*.tmp"))
+
+
+def test_only_the_day_of_the_last_use_is_kept(store):
+    key_id = store.create_api_key("client")["id"]
+    assert store.list_api_keys()[0]["usage"]["last_used_at"] is None
+    store.record_api_key_usage(key_id, 1)
+    today = datetime.now().date().isoformat()
+    assert store.list_api_keys()[0]["usage"]["last_used_at"] == today
+    store.flush()
+    assert json.loads(store.secrets_path.read_text(encoding="utf-8"))["api_keys"][key_id]["usage"]["last_used_at"] == today
+
+
+@pytest.mark.parametrize("stored, day", [
+    ("2026-12-20T10:34:56.789012+00:00", "2026-12-20"),
+    ("2026-12-20", "2026-12-20"),
+    (None, None),
+])
+def test_an_older_time_of_the_last_use_is_shortened_when_the_file_is_opened(store, stored, day):
+    created = store.create_api_key("client")
+    payload = json.loads(store.secrets_path.read_text(encoding="utf-8"))
+    payload["api_keys"][created["id"]]["usage"] = {"total_items_processed": 7, "request_count": 3, "last_used_at": stored}
+    store.secrets_path.write_text(json.dumps(payload), encoding="utf-8")
+    restarted = auth.AuthStore(store.project_root)
+    expected = {"total_items_processed": 7, "request_count": 3, "last_used_at": day}
+    assert restarted.list_api_keys()[0]["usage"] == expected
+    saved = json.loads(store.secrets_path.read_text(encoding="utf-8"))["api_keys"][created["id"]]
+    assert saved == {**payload["api_keys"][created["id"]], "usage": expected}
+    assert restarted.match_api_key(created["token"]) == created["id"]
 
 
 def test_broken_secrets_file_fails_closed_and_is_not_overwritten(tmp_path, public_client):

@@ -164,9 +164,11 @@ Optional environment variables:
 
 ## Privacy and Debug Recording
 
-Without debug (the default) nothing about single requests is written to disk: no request log and no access lines, on neither port. The dashboard's History and the list of recent batches hold metadata only (sender, route, model, sizes, times; never the inputs), stay in memory and go 5 minutes after their end; the sums since the start stay. The service log has starts, loads and errors, without inputs, IP addresses or error texts that could quote an input: errors appear as type and code position (`RuntimeError at modeling.py:123`).
+Without debug (the default) nothing about single requests is written to disk: no request log and no access lines, on neither port. The dashboard's History and the list of recent batches hold metadata only (sender, route, model, sizes, times; never the inputs), stay in memory and go 5 minutes after their end; the sums since the start stay. The service log has starts, loads and errors, without inputs, IP addresses or error texts that could quote an input: errors appear as type and code position (`RuntimeError at modeling.py:123`). Each client API key keeps its sums and the day of its last use, not the time.
 
 To look for a fault, switch on "Debug recording" on the Settings tab (or `PUT /api/admin/debug`) for 1 hour (default), 8 hours, 24 hours or until you switch it off. While it is on, every page of the dashboard says so, both lists keep older entries, and `logs/debug.log` records sender (IP address), time, path, model, sizes, durations and errors of each request. The inputs themselves are not recorded, but the full text of an unexpected error is, and that may quote one. Access lines appear for connections opened after the switch. The file rotates at 20 MB to `debug.log.1`. When debug ends or is switched off, both files and the older entries are deleted. The switch survives a restart (`logs/debug.json`); a missing, damaged or expired file means off.
+
+Before going back to a version without this switch, switch debug off while the service still runs. An older version ignores `logs/debug.json`, `logs/debug.log` and `logs/debug.log.1`: the recordings would stay, and "until I switch it off" would be on again after the next update. If the service no longer starts, delete these three files by hand.
 
 At a start with debug off the service also deletes the request log of older versions (`embedding_log.jsonl`). Settings, accounts, keys, certificates and other files are never touched.
 

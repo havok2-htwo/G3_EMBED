@@ -60,6 +60,14 @@ def _parse_iso(value: Any) -> Optional[datetime]:
     return parsed
 
 
+def _day(value: Any) -> Optional[str]:
+    """Only the day of an ISO timestamp, in the server's time zone; a plain day (2026-12-28) stays as it is."""
+    parsed = _parse_iso(value)
+    if parsed is None:
+        return None
+    return str(value) if len(str(value)) == 10 else parsed.astimezone().date().isoformat()
+
+
 class SecretsFileError(RuntimeError):
     """The secrets file exists but cannot be read or parsed. The store then refuses every check (fail closed)."""
 
@@ -177,6 +185,10 @@ class AuthStore:
         for section in ("users", "sessions", "api_keys"):
             if not isinstance(payload.get(section), dict):
                 payload[section] = {}
+        for rec in payload["api_keys"].values():  # older versions kept the exact time of the last request
+            usage = rec.get("usage") if isinstance(rec, dict) else None
+            if isinstance(usage, dict):
+                usage["last_used_at"] = _day(usage.get("last_used_at"))
 
     def _bootstrap(self) -> None:
         with self._lock:
@@ -409,7 +421,7 @@ class AuthStore:
             usage = rec.setdefault("usage", {"total_items_processed": 0, "request_count": 0, "last_used_at": None})
             usage["total_items_processed"] = int(usage.get("total_items_processed") or 0) + int(items or 0)
             usage["request_count"] = int(usage.get("request_count") or 0) + 1
-            usage["last_used_at"] = now_iso()
+            usage["last_used_at"] = _day(now_iso())  # only the day: privacy
             self._usage_dirty = True
             if self._flush_timer is None:
                 self._flush_timer = threading.Timer(USAGE_FLUSH_SECONDS, self.flush)
