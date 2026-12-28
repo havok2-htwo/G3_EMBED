@@ -5,6 +5,8 @@ __pycache__/
 .tmp/
 logs/*.json
 logs/*.jsonl
+logs/service.log
+logs/service.err.log
 # Certificate and private key of the optional HTTPS port
 logs/tls/
 *.key

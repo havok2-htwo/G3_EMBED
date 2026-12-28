@@ -377,9 +377,15 @@ HTTPS access of this service (shared G3 module, schema 1). Needs no API key, hol
   `names`: IPs and host names in the certificate, without prefix. `not_after`: ISO 8601 in UTC.
 - `created` (ISO 8601 in UTC, information only): when this service made the certificate and its CA. Missing with an own
   certificate (`G3_TLS_CERT_FILE`).
-- Switched off: `{"schema": 1, "enabled": false}`. Switched on but not running: the same plus `error`, one of
-  `config_error`, `certificate_error`, `cryptography_missing`, `port_unavailable`, `not_ready` (still being prepared,
-  ask again), `listener_stopped`, `no_lifespan`, `internal_error`; the reason is in the server log.
+- Switched off: `{"schema": 1, "enabled": false}`. Switched on but not usable: the same plus `error`, one of
+  `config_error`, `certificate_error`, `certificate_expired`, `cryptography_missing`, `port_unavailable`, `not_ready`
+  (still being prepared, ask again), `listener_stopped`, `no_lifespan`, `internal_error`; the reason is in the server log.
+- After `port_unavailable`, `listener_stopped` and `certificate_error` the server tries again about every 30 s. The error
+  stays until HTTPS is back, then the answer is `enabled: true` as before. No new certificate or CA is created on the way.
+- `certificate_expired`: `not_after` has passed by the server's clock. The HTTPS port still answers, but clients that
+  check the certificate refuse it. The certificate is not renewed on its own.
+- For monitoring: ask this route over HTTP and alert when `enabled` is not `true`. `/health` says nothing about HTTPS.
+- `curl` on Windows needs `--ssl-no-revoke` next to `--cacert`, because the CA has no revocation list.
 - Servers before this version answer 404: treat it like switched off.
 - No silent fallback: a client that has used HTTPS with this address once must not send keys or content over HTTP by
   itself when the answer says `enabled: false`, carries `error`, is 404 or missing. The answer over HTTP can be forged,
@@ -401,6 +407,8 @@ Request:
 ```
 
 `encoding_format: "base64"` (what the OpenAI SDKs send by default) returns each `embedding` as a base64 string of little-endian float32 values instead of a float list; `"float"` or omitting it returns float lists.
+
+The OpenAI field `dimensions` is ignored: the answer always holds vectors of the model's full size (768 for `google/embeddinggemma-2`), without an error or a hint. A client that needs shorter vectors must cut and normalise them itself, if the model allows it.
 
 `input_type` and `truncate` work as for `POST /embed` (non-standard extensions; OpenAI clients can send them as extra body fields). Texts over the token limit return the same HTTP 400 `input_too_long` error.
 
