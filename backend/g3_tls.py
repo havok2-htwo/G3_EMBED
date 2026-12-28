@@ -29,10 +29,12 @@ Environment (read when the server starts):
     G3_TLS_CA_FILE    required with an own certificate: the one root CA clients should trust (PEM). It is reported to
                       clients and must have issued the certificate (directly or through the chain in the file above)
 
-GET /v1/tls needs no key and holds public data only. Over plain HTTP a man in the middle could replace the answer, so
-the first contact should compare ca_sha256 with the one in the service log. A client that has used HTTPS once must not
-fall back to HTTP by itself when the answer says enabled=false, carries `error` or is missing. A client must ask only a
-service it addresses directly: behind a gateway or proxy the port belongs to the machine behind it.
+GET /v1/tls needs no key and holds public data only. `created` is missing with an own certificate. The admin UI shows the
+answer in frontend/src/TlsPanel.tsx, with one sentence per `error` code: keep both lists the same. Over plain HTTP a man
+in the middle could replace the answer, so the first contact should compare ca_sha256 with the one in the service log. A
+client that has used HTTPS once must not fall back to HTTP by itself when the answer says enabled=false, carries `error`
+or is missing. A client must ask only a service it addresses directly: behind a gateway or proxy the port belongs to the
+machine behind it.
 
 Wiring (G3_EMBED shown):
 
@@ -69,6 +71,7 @@ SCHEMA = 1
 TLS_ROUTE = "/v1/tls"
 PORT_OFFSET = 10000
 VALID_DAYS = 5 * 365 + 1
+BACKDATE = dt.timedelta(days=1)  # generated certificates are valid from a day earlier, for clients with a slow clock
 EXPIRY_WARNING_DAYS = 60
 KEY_NAME, CERT_NAME, CA_NAME = "server.key", "server.pem", "ca.pem"
 STAGING_NAME = ".new"
@@ -114,6 +117,8 @@ def _payload(
             names=list(material.names),
             ca_pem=material.ca_pem,
         )
+        if material.created is not None:
+            body["created"] = material.created.strftime("%Y-%m-%dT%H:%M:%SZ")
     if error is not None:
         body["error"] = error
     return body
@@ -210,6 +215,7 @@ class Material:
     not_after: dt.datetime
     names: tuple[str, ...]  # subjectAltName: plain IPs and host names
     ca_pem: str
+    created: Optional[dt.datetime]  # when this service made the certificate and its CA; None: an own certificate
 
 
 def _crypto():
@@ -266,7 +272,7 @@ def _issue(service: str, names: list[Any]) -> tuple[bytes, bytes, bytes]:
         return x509.KeyUsage(**{flag: on.get(flag, False) for flag in flags})
 
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-    start, end = now - dt.timedelta(days=1), now + dt.timedelta(days=VALID_DAYS)  # a day of tolerance for slow clocks
+    start, end = now - BACKDATE, now + dt.timedelta(days=VALID_DAYS)
     ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
     ca_name = subject(f"G3 {service} CA {secrets.token_hex(4)}")
     ca_ski = x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key())
@@ -498,6 +504,7 @@ def prepare(settings: Settings) -> Material:
         not_after=leaf.not_valid_after_utc,
         names=names,
         ca_pem=ca_pem,
+        created=ca.not_valid_before_utc + BACKDATE if settings.cert_file is None else None,
     )
 
 

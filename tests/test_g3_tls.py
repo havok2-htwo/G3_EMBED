@@ -5,8 +5,10 @@ import asyncio
 import contextlib
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
+import re
 import signal
 import socket
 import ssl
@@ -47,6 +49,10 @@ def make_app() -> FastAPI:
     async def hello(request: Request):
         return {"scheme": request.url.scheme, "state": request.state.shared, "http": request.scope["http_version"],
                 "key": request.headers.get("authorization")}
+
+    @app.get("/loop")
+    async def loop():
+        return type(asyncio.get_running_loop()).__module__
 
     @app.post("/upload")
     async def upload(request: Request):
@@ -161,7 +167,8 @@ def peer_certificate(port: int) -> bytes:
 def test_same_app_on_both_ports_with_one_lifespan(start):
     service = start()
     info = service.info()
-    assert set(info) == {"schema", "enabled", "port", "cert_sha256", "ca_sha256", "not_after", "names", "ca_pem"}
+    assert set(info) == {"schema", "enabled", "port", "cert_sha256", "ca_sha256", "not_after", "names", "ca_pem",
+                         "created"}
     assert (info["schema"], info["enabled"], info["port"]) == (1, True, service.tls_port)
     assert info["cert_sha256"] == hashlib.sha256(peer_certificate(service.tls_port)).hexdigest()
     assert info["ca_sha256"] == hashlib.sha256(ssl.PEM_cert_to_DER_cert(info["ca_pem"])).hexdigest()
@@ -240,7 +247,11 @@ def test_wrong_ca_wrong_name_and_old_tls_are_refused(start, tmp_path):
 
 def test_certificate_fields(tmp_path):
     settings = g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "tls", names=("192.0.2.7", "Embed.example"))
+    before = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     material = g3_tls.prepare(settings)
+    assert before <= material.created <= dt.datetime.now(dt.timezone.utc)
+    created = g3_tls._payload(enabled=True, port=1, material=material)["created"]
+    assert created == f"{material.created:%Y-%m-%dT%H:%M:%SZ}"
     leaf = x509.load_pem_x509_certificate((tmp_path / "tls" / "server.pem").read_bytes())
     ca = x509.load_pem_x509_certificate(material.ca_pem.encode())
     leaf.verify_directly_issued_by(ca)
@@ -270,6 +281,26 @@ def test_only_the_server_key_is_stored_and_only_for_the_owner(tmp_path, capfd):
         assert len(entries) == 3 and all(line.rstrip().endswith(":(F)") for line in entries)  # (I) = inherited
     else:
         assert (folder / "server.key").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file rights")
+def test_rights_do_not_depend_on_the_umask_and_are_set_back(tmp_path, capfd):
+    settings = g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "tls")
+    key = settings.directory / "server.key"
+    before = os.umask(0)
+    try:
+        g3_tls.prepare(settings)
+    finally:
+        os.umask(before)
+    assert key.stat().st_mode & 0o777 == 0o600 and settings.directory.stat().st_mode & 0o777 == 0o700
+    key.chmod(0o644)
+    g3_tls.prepare(settings)
+    assert key.stat().st_mode & 0o777 == 0o600 and "setting it back to 0600" in capfd.readouterr().err
+    combined = tmp_path / "own.pem"
+    combined.write_bytes(key.read_bytes() + (settings.directory / "server.pem").read_bytes())
+    combined.chmod(0o644)
+    g3_tls.prepare(own(combined, settings.directory / "ca.pem"))
+    assert "every user of this machine" in capfd.readouterr().err and combined.stat().st_mode & 0o777 == 0o644
 
 
 # ---------------------------------------------------------------- restarts, never replace
@@ -312,6 +343,7 @@ def test_own_certificate(start, tmp_path):
     combined.write_bytes((mine / "server.key").read_bytes() + (mine / "server.pem").read_bytes())
     service = start(CERT_FILE=combined, CA_FILE=mine / "ca.pem")
     assert service.info()["cert_sha256"] == made.cert_sha256
+    assert made.created is not None and "created" not in service.info()  # not made by this service
     with service.client() as client:
         assert client.get("/hello").status_code == 200
     assert not (tmp_path / "tls").exists()
@@ -592,8 +624,9 @@ g3_tls.run_server(app, service="embed", host="127.0.0.1", port={port}, tls_dir={
 """
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_process_stops_on_a_signal(tmp_path, enabled):
+@contextlib.contextmanager
+def service_process(tmp_path: Path, enabled: bool):
+    """The service as a process of its own: (process, HTTP port, HTTPS port, first answer of /v1/tls)."""
     port, tls_port = free_port(), free_port()
     script = tmp_path / "service.py"
     script.write_text(SCRIPT.format(root=str(PROJECT_ROOT), tests=str(PROJECT_ROOT / "tests"), port=port,
@@ -611,6 +644,25 @@ def test_process_stops_on_a_signal(tmp_path, enabled):
             except httpx.TransportError:
                 assert process.poll() is None and time.monotonic() < deadline
                 time.sleep(0.1)
+        yield process, port, tls_port, info
+    finally:
+        process.kill()
+        process.communicate()
+
+
+def assert_clean_end(output: str) -> None:
+    assert output.count("Application startup complete") == 1
+    assert output.count("Application shutdown complete") == 1
+    assert "Traceback" not in output
+
+
+SIGNALS = [signal.CTRL_BREAK_EVENT] if os.name == "nt" else [signal.SIGINT, signal.SIGTERM]
+
+
+@pytest.mark.parametrize("sent", SIGNALS)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_process_stops_on_a_signal(tmp_path, enabled, sent):
+    with service_process(tmp_path, enabled) as (process, _, tls_port, info):
         assert info["enabled"] is enabled
         if enabled:
             peer_certificate(tls_port)
@@ -619,13 +671,33 @@ def test_process_stops_on_a_signal(tmp_path, enabled):
             with pytest.raises(OSError):
                 socket.create_connection(("127.0.0.1", tls_port), 1)
             assert not (tmp_path / "tls").exists()
-        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        process.send_signal(sent)
         output = process.communicate(timeout=20)[0]
-    finally:
-        process.kill()
-    assert output.count("Application startup complete") == 1
-    assert output.count("Application shutdown complete") == 1
-    assert "Traceback" not in output
+    assert_clean_end(output)
+
+
+@pytest.mark.parametrize("sent", SIGNALS)
+def test_signal_during_a_request_and_with_a_silent_client(tmp_path, sent):
+    """As `systemctl restart` in the middle of the work: the HTTPS answer is completed, an idle peer does not hold it."""
+    with service_process(tmp_path, True) as (process, port, tls_port, info):
+        loop = httpx.get(f"http://127.0.0.1:{port}/loop", trust_env=False).json()
+        assert loop.startswith("uvloop" if importlib.util.find_spec("uvloop") else "asyncio")  # what production runs
+        context = ssl.create_default_context(cadata=info["ca_pem"])
+        with socket.create_connection(("127.0.0.1", tls_port)) as raw, context.wrap_socket(
+            raw, server_hostname="127.0.0.1"
+        ) as idle, httpx.Client(verify=context, trust_env=False, timeout=30) as client:
+            idle.sendall(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert idle.recv(4096).startswith(b"HTTP/1.1 200")
+            with client.stream("GET", f"https://127.0.0.1:{tls_port}/stream?count=8&pause=0.25") as response:
+                parts = response.iter_text()
+                text = next(parts)
+                process.send_signal(sent)
+                text += "".join(parts)
+            finished = time.monotonic()
+            output = process.communicate(timeout=20)[0]
+            assert time.monotonic() - finished < g3_tls.SHUTDOWN_GRACE_S + 3
+    assert text.splitlines() == [f"part {index}" for index in range(8)]
+    assert_clean_end(output)
 
 
 @pytest.mark.parametrize("value", [None, "", "0", "off", "maybe"])
@@ -648,6 +720,16 @@ def test_import_does_not_need_cryptography():
     code = "import sys; import backend.g3_tls; print('cryptography' in sys.modules, 'uvicorn' in sys.modules)"
     done = subprocess.run([sys.executable, "-c", code], cwd=PROJECT_ROOT, capture_output=True, text=True, check=True)
     assert done.stdout.split() == ["False", "False"]
+
+
+def test_admin_panel_explains_every_error_code():
+    source = (PROJECT_ROOT / "backend" / "g3_tls.py").read_text(encoding="utf-8")
+    panel = PROJECT_ROOT / "frontend" / "src" / "TlsPanel.tsx"
+    if not panel.exists():
+        pytest.skip("module and test alone, without the frontend")
+    codes = set(re.findall(r'TlsError\(\s*"([a-z][a-z0-9_]*)"', source))
+    listed = panel.read_text(encoding="utf-8").split("const ERROR_TEXT", 1)[1].split("};", 1)[0]
+    assert codes == set(re.findall(r"^  ([a-z0-9_]+):", listed, re.M)) and len(codes) == 8
 
 
 def test_default_port_and_payload_is_json(tmp_path):

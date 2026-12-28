@@ -139,6 +139,7 @@ These are environment variables of the server process: set them in the shell bef
 - The first start creates a CA of its own and a server certificate for 5 years (`server.key`, `server.pem`, `ca.pem`). The CA's key is never written, so nobody can issue further certificates with it. Back up `logs/tls` like a password.
 - Later starts use the same files. They are never replaced or renewed on their own, also not when a file is missing or damaged (HTTPS stays off then), because clients remember the CA; from 60 days before the end the log warns. For a new certificate (other names, new term) stop the server, delete the directory, start again, and make the clients trust the new one.
 - To renew certificates without asking clients again, use an own certificate and keep its CA key outside the service.
+- The admin dashboard shows the state under **API keys**, panel **HTTPS access**: port, SHA-256 of the CA (in groups of four; copying gives the plain 64 digits, as Genesis3 expects them), names, creation and end date, and what to do when HTTPS does not run.
 - Clients get port, fingerprints and CA from `GET /v1/tls` (see `API_DOCUMENTATION.md`). The log line `[G3_TLS] HTTPS on ...` shows the CA's SHA-256 too: compare it once, the answer over plain HTTP could be forged on the way.
 - When HTTPS cannot start (port in use, unreadable certificate, mistyped setting), the HTTP port still runs. The log says `[G3_TLS] ERROR: HTTPS is NOT available`, and `GET /v1/tls` shows `enabled: false` with an `error` code. Clients that have used HTTPS before must report that and not fall back to HTTP on their own.
 - Key file rights: on Linux the generated `server.key` is 0600 and set back to it at every start; an own key that every user can read gets a warning and is not changed. On Windows the generated key is readable by the service account, SYSTEM and Administrators only, but the rights are set once, at its creation, and not checked later; for an own key check them yourself.
@@ -183,6 +184,7 @@ Image, audio and video inputs are objects in the same list (see [Image, Audio an
 - `backend/genesis_embed_server_model_manager.py`: Hugging Face cache status/download/delete
 - `backend/g3_tls.py`: optional HTTPS port, its certificate and `GET /v1/tls`
 - `frontend/src/App.tsx`: admin dashboard and Embedding Lab
+- `frontend/src/TlsPanel.tsx`: panel "HTTPS access" (shared, identical in all four G3 services)
 - `tests/`: pytest suite (CPU only by default; see [Tests](#tests))
 
 ## Token Window, GPU Batch Size and Quantization

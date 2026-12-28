@@ -367,13 +367,16 @@ HTTPS access of this service (shared G3 module, schema 1). Needs no API key, hol
 ```json
 {"schema": 1, "enabled": true, "port": 18777, "cert_sha256": "<64 lower-case hex digits>",
  "ca_sha256": "<64 lower-case hex digits>", "not_after": "2031-12-28T00:00:00Z",
- "names": ["192.0.2.10", "embed.example", "localhost", "127.0.0.1", "::1"], "ca_pem": "-----BEGIN CERTIFICATE-----\n..."}
+ "names": ["192.0.2.10", "embed.example", "localhost", "127.0.0.1", "::1"], "ca_pem": "-----BEGIN CERTIFICATE-----\n...",
+ "created": "2026-12-28T00:00:00Z"}
 ```
 
 - `port`: HTTPS port on the same host, with the same routes and API keys. `cert_sha256`: SHA-256 of the server
   certificate (DER). `ca_pem`: the CA to trust for this service only, exactly one certificate of at most 16 KiB.
   `ca_sha256`: SHA-256 of that CA (DER); this is what a client remembers per address. Compute it from `ca_pem` yourself.
   `names`: IPs and host names in the certificate, without prefix. `not_after`: ISO 8601 in UTC.
+- `created` (ISO 8601 in UTC, information only): when this service made the certificate and its CA. Missing with an own
+  certificate (`G3_TLS_CERT_FILE`).
 - Switched off: `{"schema": 1, "enabled": false}`. Switched on but not running: the same plus `error`, one of
   `config_error`, `certificate_error`, `cryptography_missing`, `port_unavailable`, `not_ready` (still being prepared,
   ask again), `listener_stopped`, `no_lifespan`, `internal_error`; the reason is in the server log.

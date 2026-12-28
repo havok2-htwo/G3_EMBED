@@ -45,6 +45,7 @@ import { PerfPanel, clearPerfHistory, gpuTitle, usePerfFeed, usePerfLatest } fro
 import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedModelsPanel";
 import type { ServedEntry } from "./ServedModelsPanel";
 import { catalogFromApi, embedFields, makeDeviceLabel, savedFromSettings, statesFromRuntime } from "./servedModels";
+import { TlsPanel } from "./TlsPanel";
 import { CopyButton, ToastHost, toast } from "./Toasts";
 import { useVisiblePolling } from "./usePolling";
 
@@ -1398,6 +1399,7 @@ export default function App() {
           {content[activeTab]}
           <div className="tab-stack" hidden={activeTab !== "models"}>{models}</div>
           <div className="tab-stack" hidden={activeTab !== "api-keys"}>{apiKeysTab}</div>
+          {activeTab === "api-keys" ? <TlsPanel /> : null}
         </main>
       </div>
     </>
