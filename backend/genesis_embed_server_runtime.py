@@ -483,6 +483,7 @@ def _load_model(runtime_key: RuntimeKey, settings: dict[str, Any], choice: Runti
     _require_served(runtime_key.model_id)
 
     _evict_model_variants(runtime_key)
+    _import_transformers()
     if _is_cuda_pytorch(choice):
         _disable_sdpa_gqa()
 
@@ -1209,7 +1210,23 @@ _standalone_tokenizers: OrderedDict[tuple[str, str], Any] = OrderedDict()
 _standalone_tokenizer_lock = threading.Lock()
 
 
+_transformers_import_lock = threading.Lock()
+
+
+def _import_transformers() -> None:
+    """Call before any other import from transformers or sentence_transformers. The packages load their parts on first use, and two threads doing
+    that at once (the preload and a request right after the start) get "cannot import name ...": here one waits for
+    the other. An error is left to the import that needs the class."""
+    with _transformers_import_lock:
+        try:
+            from sentence_transformers import SentenceTransformer  # noqa: F401
+            from transformers import AutoTokenizer  # noqa: F401
+        except Exception:
+            pass
+
+
 def _load_standalone_tokenizer(model_id: str, cache_folder: str) -> Any:
+    _import_transformers()
     from transformers import AutoTokenizer
 
     return AutoTokenizer.from_pretrained(
