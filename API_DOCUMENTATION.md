@@ -365,17 +365,22 @@ HTTPS access of this service (shared G3 module, schema 1). Needs no API key, hol
 `Cache-Control: no-store`. On both ports the same answer:
 
 ```json
-{"schema": 1, "enabled": true, "port": 9777, "cert_sha256": "<64 lower-case hex digits>",
- "not_after": "2031-12-28T00:00:00Z", "ca_pem": "-----BEGIN CERTIFICATE-----\n..."}
+{"schema": 1, "enabled": true, "port": 18777, "cert_sha256": "<64 lower-case hex digits>",
+ "ca_sha256": "<64 lower-case hex digits>", "not_after": "2031-12-28T00:00:00Z",
+ "names": ["192.0.2.10", "embed.example", "localhost", "127.0.0.1", "::1"], "ca_pem": "-----BEGIN CERTIFICATE-----\n..."}
 ```
 
 - `port`: HTTPS port on the same host, with the same routes and API keys. `cert_sha256`: SHA-256 of the server
-  certificate (DER). `ca_pem`: the CA to trust for this service only; `null` for an own certificate without
-  `G3_TLS_CA_FILE` (use the system's CAs or the fingerprint then).
+  certificate (DER). `ca_pem`: the CA to trust for this service only, exactly one certificate of at most 16 KiB.
+  `ca_sha256`: SHA-256 of that CA (DER); this is what a client remembers per address. Compute it from `ca_pem` yourself.
+  `names`: IPs and host names in the certificate, without prefix. `not_after`: ISO 8601 in UTC.
 - Switched off: `{"schema": 1, "enabled": false}`. Switched on but not running: the same plus `error`, one of
-  `config_error`, `certificate_error`, `cryptography_missing`, `port_unavailable`, `listener_stopped`, `no_lifespan`,
-  `internal_error`; the reason is in the server log.
+  `config_error`, `certificate_error`, `cryptography_missing`, `port_unavailable`, `not_ready` (still being prepared,
+  ask again), `listener_stopped`, `no_lifespan`, `internal_error`; the reason is in the server log.
 - Servers before this version answer 404: treat it like switched off.
+- No silent fallback: a client that has used HTTPS with this address once must not send keys or content over HTTP by
+  itself when the answer says `enabled: false`, carries `error`, is 404 or missing. The answer over HTTP can be forged,
+  and a fault would otherwise go unnoticed. Report it and let the user decide. The same goes for another `ca_sha256`.
 - Ask only a service you address directly. Behind a gateway the port is not the gateway's.
 
 ### `POST /v1/embeddings`

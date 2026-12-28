@@ -71,8 +71,8 @@ RUN useradd --create-home --uid 1000 app \
     && chown -R app:app /app
 USER app
 
-# 9777: optional HTTPS port (G3_TLS_ENABLED=1, off by default)
-EXPOSE 8777 9777
+# 18777: optional HTTPS port (G3_TLS_ENABLED=1, off by default)
+EXPOSE 8777 18777
 VOLUME ["/app/models", "/app/logs"]
 
 # The first start loads, warms up and captures CUDA graphs before /health answers quickly.

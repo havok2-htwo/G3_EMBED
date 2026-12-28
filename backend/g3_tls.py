@@ -10,25 +10,29 @@ imported, and GET /v1/tls answers {"schema": 1, "enabled": false}. On means:
   the app has started and has finished its requests before the app shuts down;
 - a problem with HTTPS (port in use, unreadable certificate, missing package) never stops the HTTP service. It is
   written to stderr and GET /v1/tls answers enabled=false with a short `error` code;
-- first start: a CA of its own (EC P-256) signs one server certificate, valid for 5 years. The CA key exists in memory
-  only and is never written. The files (server.key, server.pem, ca.pem) are reused on every later start and never
-  replaced or renewed: clients pin them. Delete the directory to get a new certificate.
+- first start (directory missing or empty): a CA of its own (EC P-256) signs one server certificate, valid for 5 years.
+  The CA key exists in memory only and is never written. The files (server.key, server.pem, ca.pem) are reused on every
+  later start and never replaced or renewed, also not when some are missing or damaged: clients remember the CA. Delete
+  the directory to get a new certificate.
 
 Environment (read when the server starts):
 
     G3_TLS_ENABLED    1/true/yes/on switches HTTPS on (default off)
-    G3_TLS_PORT       HTTPS port (default: HTTP port + 1000)
+    G3_TLS_PORT       HTTPS port (default: HTTP port + 10000)
     G3_TLS_HOST       listen address (default: the HTTP listen address)
     G3_TLS_NAMES      comma-separated IPs and host names clients use, for the subjectAltName of a new certificate
                       (default: this machine's host name and primary IP; localhost, 127.0.0.1, ::1 are always in)
-    G3_TLS_DIR        directory of the generated files (default: the tls_dir given by the service)
+    G3_TLS_DIR        directory of the generated files, writable for the service (default: the tls_dir given by the
+                      service); in a container on a volume
     G3_TLS_CERT_FILE  own certificate (PEM, server certificate first, then its chain); nothing is generated then
     G3_TLS_KEY_FILE   its unencrypted key (PEM; default: the certificate file)
-    G3_TLS_CA_FILE    the CA clients should trust (PEM), only reported in ca_pem; without it ca_pem is null
+    G3_TLS_CA_FILE    required with an own certificate: the one root CA clients should trust (PEM). It is reported to
+                      clients and must have issued the certificate (directly or through the chain in the file above)
 
 GET /v1/tls needs no key and holds public data only. Over plain HTTP a man in the middle could replace the answer, so
-the first contact should compare cert_sha256 with the fingerprint in the service log. A client must
-ask only a service it addresses directly: behind a gateway or proxy the port belongs to the machine behind it.
+the first contact should compare ca_sha256 with the one in the service log. A client that has used HTTPS once must not
+fall back to HTTP by itself when the answer says enabled=false, carries `error` or is missing. A client must ask only a
+service it addresses directly: behind a gateway or proxy the port belongs to the machine behind it.
 
 Wiring (G3_EMBED shown):
 
@@ -48,13 +52,14 @@ import datetime as dt
 import hashlib
 import ipaddress
 import os
+import re
 import secrets
 import shutil
 import socket
 import ssl
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,13 +67,15 @@ from typing import Any, Mapping, Optional
 
 SCHEMA = 1
 TLS_ROUTE = "/v1/tls"
-PORT_OFFSET = 1000
+PORT_OFFSET = 10000
 VALID_DAYS = 5 * 365 + 1
 EXPIRY_WARNING_DAYS = 60
 KEY_NAME, CERT_NAME, CA_NAME = "server.key", "server.pem", "ca.pem"
+STAGING_NAME = ".new"
+MAX_CA_PEM, MAX_NAMES = 16 * 1024, 32 * 1024  # characters; clients accept a GET /v1/tls answer of up to 64 KiB
 READY_WAIT_S = 20.0  # HTTP opens after this time at the latest, also when preparing HTTPS hangs
 # A TLS connection closes only when the peer answers; idle clients often do not (asyncio waits 30 s). Once no
-# request is running, the shutdown waits this long for them.
+# request is running, the shutdown waits this long for them (and for an HTTPS port that is still being prepared).
 SHUTDOWN_GRACE_S = 3.0
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"", "0", "false", "no", "off"})
@@ -102,7 +109,9 @@ def _payload(
         body.update(
             port=port,
             cert_sha256=material.cert_sha256,
+            ca_sha256=material.ca_sha256,
             not_after=material.not_after.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            names=list(material.names),
             ca_pem=material.ca_pem,
         )
     if error is not None:
@@ -139,7 +148,7 @@ def add_tls_route(router: Any, path: str = TLS_ROUTE) -> None:
 def tls_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     raw = ((os.environ if env is None else env).get("G3_TLS_ENABLED") or "").strip().lower()
     if raw not in _TRUE and raw not in _FALSE:
-        _log(f"ERROR: G3_TLS_ENABLED={raw!r} is neither on nor off; HTTPS stays off.")
+        raise TlsError("config_error", f"G3_TLS_ENABLED={raw!r} is neither on nor off")
     return raw in _TRUE
 
 
@@ -176,6 +185,8 @@ def read_settings(
     cert_file, key_file = path("CERT_FILE"), path("KEY_FILE")
     if cert_file is None and (key_file is not None or path("CA_FILE") is not None):
         raise TlsError("config_error", "G3_TLS_KEY_FILE / G3_TLS_CA_FILE need G3_TLS_CERT_FILE")
+    if cert_file is not None and path("CA_FILE") is None:
+        raise TlsError("config_error", "G3_TLS_CERT_FILE needs G3_TLS_CA_FILE, the CA clients should trust")
     return Settings(
         service=service,
         host=value("HOST") or host,
@@ -195,8 +206,10 @@ def read_settings(
 class Material:
     context: ssl.SSLContext
     cert_sha256: str  # of the server certificate (DER), lower-case hex
+    ca_sha256: str  # of the CA certificate (DER): what clients remember
     not_after: dt.datetime
-    ca_pem: Optional[str]
+    names: tuple[str, ...]  # subjectAltName: plain IPs and host names
+    ca_pem: str
 
 
 def _crypto():
@@ -209,26 +222,28 @@ def _crypto():
     return x509
 
 
+_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+_HOST_NAME = re.compile(rf"(?:\*\.)?(?:{_LABEL}\.)*(?!\d+\Z){_LABEL}\Z")  # a last label of digits only is a mistyped IP
+
+
 def _general_name(x509: Any, name: str) -> Any:
-    try:
-        return x509.IPAddress(ipaddress.ip_address(name.strip("[]")))
-    except ValueError:
-        pass
-    try:
-        host = name.rstrip(".").encode("idna").decode("ascii") if not name.isascii() else name.rstrip(".")
-        if not host or any(char in host for char in "/: "):
-            raise ValueError(name)
-        return x509.DNSName(host)
-    except ValueError:
-        raise TlsError("config_error", f"{name!r} in G3_TLS_NAMES is neither an IP nor a host name") from None
+    with contextlib.suppress(ValueError):
+        address = ipaddress.ip_address(name.strip("[]"))
+        if not address.is_unspecified and "%" not in name:
+            return x509.IPAddress(address)
+    with contextlib.suppress(ValueError):  # UnicodeError is one
+        host = name.rstrip(".").lower()
+        host = host if host.isascii() else host.encode("idna").decode("ascii")
+        if len(host) <= 253 and _HOST_NAME.match(host):
+            return x509.DNSName(host)
+    raise TlsError("config_error", f"{name!r} in G3_TLS_NAMES is neither an IP nor a host name (separate with commas)")
 
 
-def _own_names() -> list[str]:
+def _own_names(x509: Any) -> list[str]:
     """Host name and the address of the default route (a UDP connect only picks the route, it sends nothing)."""
     names = []
-    host = socket.gethostname()
-    if host.isascii() and host:
-        names.append(host)
+    with contextlib.suppress(TlsError):  # a host name no certificate can carry is left out
+        names.append(_general_name(x509, socket.gethostname()).value)
     with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.connect(("192.0.2.1", 9))
         names.append(probe.getsockname()[0])
@@ -313,34 +328,62 @@ def _write_new(path: Path, data: bytes, *, private: bool = False) -> None:
         os.fsync(handle.fileno())
 
 
+def _in_container() -> bool:
+    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+
+
+def _on_root_file_system(folder: Path) -> bool:
+    return os.stat(folder).st_dev == os.stat("/").st_dev
+
+
+def _key_mode(path: Path) -> int:
+    """Permission bits; 0 on Windows, where they say nothing about who can read the file."""
+    return 0 if os.name == "nt" else path.stat().st_mode & 0o777
+
+
+def _rename(source: Path, target: Path) -> None:
+    for attempt in range(5):
+        try:
+            os.rename(source, target)
+            return
+        except PermissionError:  # Windows: a virus scanner may still hold the new file
+            if attempt == 4 or os.name != "nt":
+                raise
+            time.sleep(0.2)
+
+
 def _generate(settings: Settings, x509: Any) -> None:
-    """Create the directory with its three files in one step (rename): never half a set, never over an existing one."""
-    names = [_general_name(x509, name) for name in (*(settings.names or _own_names()), "localhost", "127.0.0.1", "::1")]
-    names = list(dict.fromkeys(names))
-    if not settings.names and Path("/.dockerenv").exists():
+    """Fill the missing or empty directory. The complete set is written to a subdirectory first and then moved up, so
+    the directory may be a mount point. Interrupted in between, it is incomplete: an error, never a silent new CA."""
+    wanted = settings.names or _own_names(x509)
+    names = list(dict.fromkeys(_general_name(x509, name) for name in (*wanted, "localhost", "127.0.0.1", "::1")))
+    if not settings.names and _in_container():
         _log("WARNING: inside a container the own host name and IP are not the ones clients use. Set G3_TLS_NAMES to "
              "the IPs and names of the host, delete the certificate directory and restart.")
     target = settings.directory
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".g3tls-", dir=target.parent))  # 0700
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging = target / STAGING_NAME
+    staging.mkdir(mode=0o700)  # fails when another process is at it
+    moved: list[Path] = []
     try:
+        if any(entry != staging for entry in target.iterdir()):
+            raise FileExistsError(f"another process has just filled {target}")
         key_pem, cert_pem, ca_pem = _issue(settings.service, names)
         _write_new(staging / KEY_NAME, key_pem, private=True)
         _write_new(staging / CERT_NAME, cert_pem)
         _write_new(staging / CA_NAME, ca_pem)
-        if target.is_dir():
-            target.rmdir()  # empty, checked by the caller; fails on a mount point
-        for attempt in range(5):
-            try:
-                os.rename(staging, target)
-                break
-            except PermissionError:  # Windows: a virus scanner may still hold the new files
-                if attempt == 4 or os.name != "nt":
-                    raise
-                time.sleep(0.2)
+        for name in (KEY_NAME, CERT_NAME, CA_NAME):
+            _rename(staging / name, target / name)
+            moved.append(target / name)
+    except BaseException:
+        for file in moved:  # made here and never used
+            with contextlib.suppress(OSError):
+                file.unlink()
+        raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    _log(f"New CA and server certificate in {target} for: {', '.join(str(name.value) for name in names)}")
+    _log(f"FIRST START of HTTPS: created a NEW CA and server certificate in {target} for: "
+         f"{', '.join(str(name.value) for name in names)}. Clients that knew an earlier CA must trust this one.")
 
 
 def _own_files(settings: Settings, x509: Any) -> tuple[Path, Path, Path]:
@@ -356,25 +399,67 @@ def _own_files(settings: Settings, x509: Any) -> tuple[Path, Path, Path]:
             f"{folder} exists but lacks {', '.join(missing)}. Nothing was replaced: restore the files, or delete the "
             "directory for a new certificate (clients must then trust the new one)",
         )
-    if os.name != "nt" and files[1].stat().st_mode & 0o077:
+    if _in_container() and _on_root_file_system(folder):
+        _log(f"WARNING: {folder} is not on a volume. A new container gets a new CA, which clients must trust again.")
+    if _key_mode(files[1]) & 0o077:
         _log(f"WARNING: {files[1]} was accessible to other users; setting it back to 0600.")
         os.chmod(files[1], 0o600)
     return files
 
 
-def _check_leaf(settings: Settings, x509: Any, leaf: Any) -> None:
+def _load_ca(x509: Any, data: bytes) -> Any:
+    cas = x509.load_pem_x509_certificates(data)
+    if len(cas) != 1:
+        raise ValueError(f"the CA file must hold exactly one certificate, not {len(cas)}")
+    try:
+        is_ca = cas[0].extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    except x509.ExtensionNotFound:
+        is_ca = False
+    if not is_ca:
+        raise ValueError("the certificate in the CA file is not a CA (CA:TRUE is missing)")
+    return cas[0]
+
+
+def _check_trust(context: ssl.SSLContext, ca_pem: str) -> None:
+    """A handshake in memory with a client that trusts only `ca_pem`: what GET /v1/tls promises has to work."""
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.check_hostname = False  # the names are the clients' business
+    client.load_verify_locations(cadata=ca_pem)
+    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    sides = (client.wrap_bio(to_client, to_server), context.wrap_bio(to_server, to_client, server_side=True))
+    try:
+        for _ in range(3):
+            for side in sides:
+                with contextlib.suppress(ssl.SSLWantReadError):
+                    side.do_handshake()
+    except ssl.SSLCertVerificationError as exc:
+        if exc.verify_code not in (9, 10):  # not yet valid, expired: may be this machine's clock
+            raise ValueError(f"the server certificate does not lead to the given CA: {exc.verify_message}") from exc
+        _log(f"WARNING: clients will refuse the server certificate: {exc.verify_message}.")
+
+
+def _certificate_names(x509: Any, leaf: Any) -> tuple[str, ...]:
+    try:
+        names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        names = ()
+    return tuple(str(name.value) for name in names if isinstance(name, (x509.IPAddress, x509.DNSName)))
+
+
+def _check_leaf(settings: Settings, x509: Any, leaf: Any, names: tuple[str, ...]) -> None:
     left = leaf.not_valid_after_utc - dt.datetime.now(dt.timezone.utc)
     if left.days < EXPIRY_WARNING_DAYS:
         state = "has EXPIRED" if left.total_seconds() < 0 else f"expires in {left.days} days"
         _log(f"WARNING: the server certificate {state}. It is not renewed automatically.")
-    try:
-        covered = set(leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value)
-    except x509.ExtensionNotFound:
-        covered = set()
-    absent = [name for name in settings.names if _general_name(x509, name) not in covered]
-    if absent:
-        _log(f"WARNING: the existing certificate does not cover {', '.join(absent)} from G3_TLS_NAMES and is not "
-             "replaced. Delete it to get a new one.")
+    if not names:
+        _log("WARNING: the server certificate has no IP or host name (subjectAltName); clients will refuse it.")
+    if sum(map(len, names)) > MAX_NAMES:
+        raise ValueError("the server certificate has too many names")
+    if settings.cert_file is None:  # G3_TLS_NAMES is only about the generated one
+        absent = [name for name in settings.names if str(_general_name(x509, name).value) not in names]
+        if absent:
+            _log(f"WARNING: the existing certificate does not cover {', '.join(absent)} from G3_TLS_NAMES and is not "
+                 "replaced. Delete the certificate directory to get a new one.")
 
 
 def prepare(settings: Settings) -> Material:
@@ -384,7 +469,11 @@ def prepare(settings: Settings) -> Material:
 
     try:
         if settings.cert_file is not None:
-            cert_file, key_file, ca_file = settings.cert_file, settings.key_file, settings.ca_file
+            cert_file, key_file, ca_file = settings.cert_file, settings.key_file or settings.cert_file, settings.ca_file
+            if ca_file is None:
+                raise TlsError("config_error", "an own certificate needs the CA clients should trust")
+            if _key_mode(key_file) & 0o007:
+                _log(f"WARNING: every user of this machine can access the key {key_file}. Its rights are not changed.")
         else:
             cert_file, key_file, ca_file = _own_files(settings, x509)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -393,17 +482,21 @@ def prepare(settings: Settings) -> Material:
         # The callable keeps OpenSSL from asking for a passphrase on the terminal: an encrypted key is an error.
         context.load_cert_chain(cert_file, key_file, password=lambda: "")
         leaf = x509.load_pem_x509_certificates(cert_file.read_bytes())[0]
-        ca_pem = None
-        if ca_file is not None:  # parsed and written again, so nothing but certificates can get out
-            cas = x509.load_pem_x509_certificates(ca_file.read_bytes())
-            ca_pem = "".join(ca.public_bytes(Encoding.PEM).decode("ascii") for ca in cas)
-        _check_leaf(settings, x509, leaf)
+        ca = _load_ca(x509, ca_file.read_bytes())
+        ca_pem = ca.public_bytes(Encoding.PEM).decode("ascii")  # written anew: only the certificate can get out
+        if len(ca_pem) > MAX_CA_PEM:
+            raise ValueError("the CA certificate is larger than 16 KiB")
+        names = _certificate_names(x509, leaf)
+        _check_trust(context, ca_pem)
+        _check_leaf(settings, x509, leaf, names)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:  # ssl.SSLError is an OSError
         raise TlsError("certificate_error", f"certificate not usable: {exc}") from exc
     return Material(
         context=context,
         cert_sha256=hashlib.sha256(leaf.public_bytes(Encoding.DER)).hexdigest(),
+        ca_sha256=hashlib.sha256(ca.public_bytes(Encoding.DER)).hexdigest(),
         not_after=leaf.not_valid_after_utc,
+        names=names,
         ca_pem=ca_pem,
     )
 
@@ -420,6 +513,28 @@ def _bind(host: str, port: int) -> socket.socket:
         raise TlsError("port_unavailable", f"cannot listen on {host}:{port}: {exc}") from exc
     sock.setblocking(False)
     return sock
+
+
+async def _in_daemon_thread(function: Any, *args: Any) -> Any:
+    """asyncio.to_thread, but a call that hangs (dead network drive) cannot keep the process from ending."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(result: Any, error: Optional[BaseException]) -> None:
+        if not future.done():
+            future.set_result(result) if error is None else future.set_exception(error)
+
+    def work() -> None:
+        result, error = None, None
+        try:
+            result = function(*args)
+        except Exception as exc:  # noqa: BLE001 - raised again by the await
+            error = exc
+        with contextlib.suppress(RuntimeError):  # the loop is closed: nobody waits any more
+            loop.call_soon_threadsafe(deliver, result, error)
+
+    threading.Thread(target=work, name="g3-tls-prepare", daemon=True).start()
+    return await future
 
 
 def _uvicorn_server(config: Any) -> Any:
@@ -458,6 +573,10 @@ class _TwoPorts:
             message = await receive()
             if message["type"] == "lifespan.shutdown" and self.task is not None:
                 self.closing = True
+                if not self.ready.is_set():
+                    await asyncio.wait({self.task}, timeout=SHUTDOWN_GRACE_S)
+                    if not self.ready.is_set():
+                        self.task.cancel()  # still being prepared, no HTTPS request can be running
                 await asyncio.wait({self.task})
             return message
 
@@ -466,8 +585,11 @@ class _TwoPorts:
             answered = True
             if message["type"] == "lifespan.startup.complete":
                 self.task = asyncio.create_task(self._run(), name="g3-tls")
-                with contextlib.suppress(asyncio.TimeoutError):
+                try:
                     await asyncio.wait_for(self.ready.wait(), READY_WAIT_S)
+                except asyncio.TimeoutError:
+                    self._failed(TlsError("not_ready", f"still being prepared after {READY_WAIT_S:.0f} s (is "
+                                          "the certificate directory reachable?); it opens when that is done"))
             await send(message)
 
         try:
@@ -492,7 +614,7 @@ class _TwoPorts:
         sock = None
         try:
             settings = read_settings(*self.args)
-            material = await asyncio.to_thread(prepare, settings)
+            material = await _in_daemon_thread(prepare, settings)
             sock = _bind(settings.host, settings.port)
             await self._serve(settings, material, sock)
             if not self._http_ends():
@@ -535,8 +657,9 @@ class _TwoPorts:
                 if server.started and not self.ready.is_set():
                     _set_status(_payload(enabled=True, port=settings.port, material=material))
                     host = f"[{settings.host}]" if ":" in settings.host else settings.host
-                    _log(f"HTTPS on https://{host}:{settings.port}, same API as the HTTP port. Certificate SHA-256 "
-                         f"{material.cert_sha256}, valid until {material.not_after:%Y-%m-%d}.")
+                    _log(f"HTTPS on https://{host}:{settings.port}, same API as the HTTP port. CA SHA-256 "
+                         f"{material.ca_sha256}, certificate SHA-256 {material.cert_sha256}, valid until "
+                         f"{material.not_after:%Y-%m-%d}.")
                     self.ready.set()
                 if self._http_ends():
                     server.should_exit = True
@@ -565,8 +688,14 @@ def run_server(app: Any, *, service: str, host: str, port: int, tls_dir: Any, **
     """Use instead of uvicorn.run(app, host=..., port=...). Blocks until the service ends."""
     import uvicorn  # noqa: PLC0415
 
-    if not tls_enabled():
-        _set_status(_payload())
+    _set_status(_payload())
+    try:
+        enabled = tls_enabled()
+    except TlsError as exc:
+        enabled = False
+        _set_status(_payload(error=exc.code))
+        _log(f"ERROR: HTTPS is NOT available ({exc.code}): {exc}. The HTTP port keeps working.")
+    if not enabled:
         uvicorn.run(app, host=host, port=port, **uvicorn_kwargs)
         return
     server = build_server(app, service=service, host=host, port=port, tls_dir=tls_dir, **uvicorn_kwargs)

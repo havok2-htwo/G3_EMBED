@@ -161,9 +161,11 @@ def peer_certificate(port: int) -> bytes:
 def test_same_app_on_both_ports_with_one_lifespan(start):
     service = start()
     info = service.info()
-    assert set(info) == {"schema", "enabled", "port", "cert_sha256", "not_after", "ca_pem"}
+    assert set(info) == {"schema", "enabled", "port", "cert_sha256", "ca_sha256", "not_after", "names", "ca_pem"}
     assert (info["schema"], info["enabled"], info["port"]) == (1, True, service.tls_port)
     assert info["cert_sha256"] == hashlib.sha256(peer_certificate(service.tls_port)).hexdigest()
+    assert info["ca_sha256"] == hashlib.sha256(ssl.PEM_cert_to_DER_cert(info["ca_pem"])).hexdigest()
+    assert {"localhost", "127.0.0.1", "::1"} <= set(info["names"])
     headers = {"Authorization": "Bearer made-up"}
     plain = httpx.get(service.http + "/hello", headers=headers, trust_env=False).json()
     with service.client() as client:
@@ -237,7 +239,7 @@ def test_wrong_ca_wrong_name_and_old_tls_are_refused(start, tmp_path):
 
 
 def test_certificate_fields(tmp_path):
-    settings = g3_tls.Settings("embed", "0.0.0.0", 9777, tmp_path / "tls", names=("192.0.2.7", "embed.example"))
+    settings = g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "tls", names=("192.0.2.7", "Embed.example"))
     material = g3_tls.prepare(settings)
     leaf = x509.load_pem_x509_certificate((tmp_path / "tls" / "server.pem").read_bytes())
     ca = x509.load_pem_x509_certificate(material.ca_pem.encode())
@@ -248,6 +250,7 @@ def test_certificate_fields(tmp_path):
     names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert [str(ip) for ip in names.get_values_for_type(x509.IPAddress)] == ["192.0.2.7", "127.0.0.1", "::1"]
     assert names.get_values_for_type(x509.DNSName) == ["embed.example", "localhost"]
+    assert material.names == ("192.0.2.7", "embed.example", "localhost", "127.0.0.1", "::1")
     usage = list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
     assert usage == [x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]
     assert 5 * 365 <= (material.not_after - dt.datetime.now(dt.timezone.utc)).days <= 5 * 366
@@ -255,7 +258,7 @@ def test_certificate_fields(tmp_path):
 
 def test_only_the_server_key_is_stored_and_only_for_the_owner(tmp_path, capfd):
     folder = tmp_path / "tls"
-    material = g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 9777, folder))
+    material = g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, folder))
     assert sorted(file.name for file in folder.iterdir()) == ["ca.pem", "server.key", "server.pem"]
     assert [entry.name for entry in tmp_path.iterdir()] == ["tls"]  # no staging directory left
     key = (folder / "server.key").read_text()
@@ -284,15 +287,15 @@ def test_restart_keeps_the_certificate(start):
 
 def test_new_names_do_not_replace_the_certificate(tmp_path, capfd):
     folder = tmp_path / "tls"
-    before = g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 9777, folder))
-    after = g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 9777, folder, names=("192.0.2.99",)))
+    before = g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, folder))
+    after = g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, folder, names=("192.0.2.99",)))
     assert after.cert_sha256 == before.cert_sha256
     assert "does not cover 192.0.2.99" in capfd.readouterr().err
 
 
 @pytest.mark.parametrize("name", ["server.key", "server.pem", "ca.pem"])
 def test_incomplete_files_are_an_error_not_a_new_certificate(start, tmp_path, name, capfd):
-    g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 9777, tmp_path / "tls"))
+    g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "tls"))
     (tmp_path / "tls" / name).unlink()
     left = {file.name: file.read_bytes() for file in (tmp_path / "tls").iterdir()}
     service = start()
@@ -312,11 +315,69 @@ def test_own_certificate(start, tmp_path):
     with service.client() as client:
         assert client.get("/hello").status_code == 200
     assert not (tmp_path / "tls").exists()
-    # A CA file that also holds a key never leaks it; without a CA file ca_pem is null.
-    settings = g3_tls.Settings("mine", "127.0.0.1", 1, tmp_path / "tls", cert_file=combined, key_file=combined)
-    assert g3_tls.prepare(settings).ca_pem is None
-    leaky = g3_tls.Settings("mine", "127.0.0.1", 1, tmp_path / "tls", (), combined, combined, combined)
-    assert "PRIVATE" not in g3_tls.prepare(leaky).ca_pem
+    leaky = tmp_path / "leaky.pem"  # a CA file that also holds a key never leaks it
+    leaky.write_bytes((mine / "server.key").read_bytes() + (mine / "ca.pem").read_bytes())
+    assert g3_tls.prepare(own(combined, leaky)).ca_pem == made.ca_pem
+
+
+def own(cert: Path, ca: Path) -> g3_tls.Settings:
+    return g3_tls.Settings("mine", "127.0.0.1", 1, cert.parent / "unused", (), cert, cert, ca)
+
+
+def test_own_certificate_needs_the_one_ca_that_issued_it(start, tmp_path):
+    for name in ("mine", "other"):
+        g3_tls.prepare(g3_tls.Settings(name, "127.0.0.1", 1, tmp_path / name))
+    mine, foreign = tmp_path / "mine", tmp_path / "other" / "ca.pem"
+    combined, two = tmp_path / "combined.pem", tmp_path / "two.pem"
+    combined.write_bytes((mine / "server.key").read_bytes() + (mine / "server.pem").read_bytes())
+    two.write_bytes((mine / "ca.pem").read_bytes() + foreign.read_bytes())
+    for ca, reason in ((foreign, "does not lead to the given CA"), (two, "exactly one"), (combined, "not a CA")):
+        with pytest.raises(g3_tls.TlsError, match=reason) as caught:
+            g3_tls.prepare(own(combined, ca))
+        assert caught.value.code == "certificate_error"
+    service = start(CERT_FILE=combined)
+    assert service.info() == {"schema": 1, "enabled": False, "error": "config_error"}
+
+
+def test_own_certificate_through_an_intermediate_and_an_expired_one(tmp_path, capfd):
+    from cryptography.hazmat.primitives import hashes, serialization
+
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def issue(name, issuer, issuer_key, is_ca, days=100):
+        key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
+        cert = (
+            x509.CertificateBuilder().subject_name(subject).issuer_name(issuer or subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(days=200))
+            .not_valid_after(now + dt.timedelta(days=days))
+            .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("*.example")]), critical=False)
+            .sign(issuer_key or key, hashes.SHA256())
+        )
+        return cert, key
+
+    root, root_key = issue("root", None, None, True)
+    middle, middle_key = issue("middle", root.subject, root_key, True)
+    pem = serialization.Encoding.PEM
+    ca = tmp_path / "root.pem"
+    ca.write_bytes(root.public_bytes(pem))
+
+    def write(days, *chain):
+        leaf, key = issue("leaf", middle.subject, middle_key, False, days)
+        file = tmp_path / "chain.pem"
+        file.write_bytes(
+            key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+            + b"".join(cert.public_bytes(pem) for cert in (leaf, *chain))
+        )
+        return own(file, ca)
+
+    assert g3_tls.prepare(write(90, middle)).names == ("*.example",)
+    with pytest.raises(g3_tls.TlsError, match="does not lead to the given CA"):
+        g3_tls.prepare(write(90))  # the chain is missing in the file
+    capfd.readouterr()
+    g3_tls.prepare(write(-1, middle))
+    assert "has EXPIRED" in capfd.readouterr().err
 
 
 def test_encrypted_key_is_an_error_and_never_a_prompt(tmp_path):
@@ -327,9 +388,106 @@ def test_encrypted_key_is_an_error_and_never_a_prompt(tmp_path):
     locked = tmp_path / "locked.key"
     locked.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                          serialization.BestAvailableEncryption(b"made-up")))
+    cert, ca = tmp_path / "mine" / "server.pem", tmp_path / "mine" / "ca.pem"
     with pytest.raises(g3_tls.TlsError) as caught:
-        g3_tls.prepare(g3_tls.Settings("mine", "127.0.0.1", 1, tmp_path / "x", (), tmp_path / "mine" / "server.pem", locked))
+        g3_tls.prepare(g3_tls.Settings("mine", "127.0.0.1", 1, tmp_path / "x", (), cert, locked, ca))
     assert caught.value.code == "certificate_error"
+
+
+def test_a_mount_point_as_directory_works(tmp_path, monkeypatch):
+    """An empty directory that can neither be removed nor renamed, as a Docker volume."""
+    folder = tmp_path / "tls"
+    folder.mkdir()
+    identity = folder.stat().st_ino
+    for name in ("rmdir", "rename", "replace"):
+        original = getattr(os, name)
+
+        def refuse(path, *args, original=original, **kwargs):
+            if Path(path) == folder:
+                raise OSError("device or resource busy")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, refuse)
+    g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, folder))
+    assert folder.stat().st_ino == identity
+    assert sorted(file.name for file in folder.iterdir()) == ["ca.pem", "server.key", "server.pem"]
+
+
+def test_failed_creation_leaves_nothing_behind(tmp_path, monkeypatch):
+    settings = g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "tls")
+    real = g3_tls._rename
+
+    def fail_at_the_last(source, target):
+        if target.name == "ca.pem":
+            raise OSError("disk full")
+        real(source, target)
+
+    monkeypatch.setattr(g3_tls, "_rename", fail_at_the_last)
+    with pytest.raises(g3_tls.TlsError, match="disk full"):
+        g3_tls.prepare(settings)
+    assert not list((tmp_path / "tls").iterdir())
+    monkeypatch.setattr(g3_tls, "_rename", real)
+    g3_tls.prepare(settings)
+
+
+def test_first_starts_at_the_same_time_make_one_certificate(tmp_path):
+    settings = g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "tls")
+    results = []
+
+    def run():
+        try:
+            results.append(g3_tls.prepare(settings).ca_sha256)
+        except g3_tls.TlsError as exc:
+            results.append(exc.code)
+
+    threads = [threading.Thread(target=run) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert set(results) - {"certificate_error"} == {g3_tls.prepare(settings).ca_sha256}
+
+
+def test_files_of_two_certificates_are_an_error(tmp_path):
+    for name in ("one", "two"):
+        g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / name))
+    (tmp_path / "one" / "ca.pem").write_bytes((tmp_path / "two" / "ca.pem").read_bytes())
+    with pytest.raises(g3_tls.TlsError, match="does not lead to the given CA"):
+        g3_tls.prepare(g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "one"))
+
+
+def test_warnings_for_open_keys_and_containers_without_a_volume(tmp_path, monkeypatch, capfd):
+    settings = g3_tls.Settings("embed", "0.0.0.0", 18777, tmp_path / "tls")
+    monkeypatch.setattr(g3_tls, "_in_container", lambda: True)
+    monkeypatch.setattr(g3_tls, "_on_root_file_system", lambda folder: False)
+    g3_tls.prepare(settings)
+    first = capfd.readouterr().err
+    assert "FIRST START of HTTPS" in first and "Set G3_TLS_NAMES" in first and "not on a volume" not in first
+    monkeypatch.setattr(g3_tls, "_on_root_file_system", lambda folder: True)
+    monkeypatch.setattr(g3_tls, "_key_mode", lambda path: 0o644)
+    changed = []
+    monkeypatch.setattr(os, "chmod", lambda path, mode: changed.append((Path(path).name, mode)))
+    g3_tls.prepare(settings)
+    assert "not on a volume" in capfd.readouterr().err and changed == [("server.key", 0o600)]
+    folder, combined = settings.directory, tmp_path / "combined.pem"
+    combined.write_bytes((folder / "server.key").read_bytes() + (folder / "server.pem").read_bytes())
+    g3_tls.prepare(own(combined, folder / "ca.pem"))
+    assert "every user of this machine can access the key" in capfd.readouterr().err and len(changed) == 1
+
+
+@pytest.mark.parametrize("name", ["127.0.0.1;192.168.1.1", "192.168.1", "300.1.1.1", "0.0.0.0", "fe80::1%eth0", "a..b",
+                                  "-a.example", "x" * 64, "https://embed.example", "embed.example:18777", "*",
+                                  "a.*.example"])
+def test_mistyped_names_are_refused(name):
+    with pytest.raises(g3_tls.TlsError) as caught:
+        g3_tls._general_name(x509, name)
+    assert caught.value.code == "config_error"
+
+
+def test_usable_names():
+    good = {"[2001:db8::7]": "2001:db8::7", "Host_1.example.": "host_1.example", "*.example": "*.example",
+            "b\u00fccher.example": "xn--bcher-kva.example", "3com.example": "3com.example", "gpu-2": "gpu-2"}
+    assert {name: str(g3_tls._general_name(x509, name).value) for name in good} == good
 
 
 # ---------------------------------------------------------------- failures leave HTTP alone
@@ -356,6 +514,32 @@ def test_missing_package(start, monkeypatch):
 def test_bad_settings(start, env):
     service = start(**env)
     assert service.info() == {"schema": 1, "enabled": False, "error": "config_error"}
+
+
+def test_hanging_preparation_is_reported_and_does_not_block_the_shutdown(start, monkeypatch, capfd):
+    never, release = threading.Event(), threading.Event()
+    real = g3_tls.prepare
+    monkeypatch.setattr(g3_tls, "prepare", lambda settings: never.wait(60))
+    monkeypatch.setattr(g3_tls, "READY_WAIT_S", 0.3)
+    try:
+        service = start()
+        assert service.info() == {"schema": 1, "enabled": False, "error": "not_ready"}
+        assert httpx.get(service.http + "/hello", trust_env=False).status_code == 200
+        assert "ERROR: HTTPS is NOT available (not_ready)" in capfd.readouterr().err
+        assert service.stop() < g3_tls.SHUTDOWN_GRACE_S + 3
+        assert service.app.state.events == ["start", "stop"]
+        monkeypatch.setattr(g3_tls, "prepare", lambda settings: release.wait(60) and real(settings))
+        late = start()
+        assert late.info()["error"] == "not_ready"
+        release.set()
+        deadline = time.monotonic() + 20
+        while not late.info()["enabled"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with late.client() as client:
+            assert client.get("/hello").status_code == 200
+    finally:
+        never.set()
+        release.set()
 
 
 def test_http_port_in_use_ends_the_service_with_one_shutdown(monkeypatch, tmp_path):
@@ -455,7 +639,8 @@ def test_off_is_plain_uvicorn(monkeypatch, tmp_path, value):
     app = make_app()
     g3_tls.run_server(app, service="embed", host="0.0.0.0", port=8777, tls_dir=tmp_path / "tls", reload=False)
     assert calls == [((app,), {"host": "0.0.0.0", "port": 8777, "reload": False})]
-    assert g3_tls.tls_payload() == {"schema": 1, "enabled": False}
+    error = {"error": "config_error"} if value == "maybe" else {}  # neither on nor off: not a deliberate "off"
+    assert g3_tls.tls_payload() == {"schema": 1, "enabled": False, **error}
     assert not (tmp_path / "tls").exists()
 
 
@@ -467,7 +652,7 @@ def test_import_does_not_need_cryptography():
 
 def test_default_port_and_payload_is_json(tmp_path):
     settings = g3_tls.read_settings("embed", "0.0.0.0", 8777, tmp_path, env={})
-    assert (settings.host, settings.port, settings.directory) == ("0.0.0.0", 9777, tmp_path)
+    assert (settings.host, settings.port, settings.directory) == ("0.0.0.0", 18777, tmp_path)
     json.dumps(g3_tls.tls_payload())
 
 
