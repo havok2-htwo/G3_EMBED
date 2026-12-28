@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
+import weakref
 
 import pytest
 
@@ -159,3 +161,39 @@ def test_token_counts_of_merged_requests_reach_the_encoder_in_text_order(manager
 
     _run(scenario())
     assert seen == [(["a", "b", "c"], [3, 4, 5]), (["d", "e"], None)]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_waiting_worker_keeps_nothing_of_the_last_batch(manager_factory, fails):
+    """The worker waits for the next request without a time limit, over night too."""
+    manager, _calls = manager_factory(batch_wait_time_ms=50, batch_max_texts=8)
+    encode = manager._encoder
+    kept: list[weakref.ref] = []
+
+    async def encoder(*args):
+        if fails:
+            raise RuntimeError("made-up")
+        return await encode(*args)
+
+    class Texts(list):
+        """A list that a weak reference can point to."""
+
+    async def ask(name):
+        texts = Texts([name])
+        kept.append(weakref.ref(texts))
+        try:
+            await manager.enqueue(M, texts, {})
+        except RuntimeError:
+            assert fails
+
+    async def scenario():
+        manager._encoder = encoder
+        await manager.start()
+        await asyncio.gather(ask("a"), ask("bb"))
+        await asyncio.sleep(0.1)
+        gc.collect()
+        left = [ref() for ref in kept]
+        await manager.stop()
+        return left
+
+    assert _run(scenario()) == [None, None]

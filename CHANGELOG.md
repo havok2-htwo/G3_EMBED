@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Privacy: the batch worker no longer keeps the texts and vectors of the last batch in memory while it waits for the next request.
 - Privacy: nothing about single requests is written to disk any more, unless the new debug switch is on. Before, every request went to `logs/embedding_log.jsonl` (IP address, model, sizes; never rotated) and uvicorn wrote an access line with the IP address. A start with debug off deletes `logs/embedding_log.jsonl` for good. History and recent batches go 5 minutes after their end instead of staying until 200 newer ones push them out.
 - New debug switch (shared G3 module `backend/g3_debug.py`, `GET`/`PUT /api/admin/debug`, panel "Debug recording" on the Settings tab, notice on every page while it is on): records the metadata of each request and the access lines in `logs/debug.log` for 1, 8, 24 hours or until switched off, never the texts, and deletes it at the end. Off by default, survives a restart.
 - Errors no longer show the text of the exception, which can quote an input: log, History, recent batches and `last_error` have type and code position, a 500 of `/embed` and `/v1/embeddings` answers `embedding failed (RuntimeError)` (with media `embedding failed` as before). Failed requests now leave a line in the service log. Errors that nobody catches (threads, main thread, `__del__`) no longer print their text to the service log either, only type and code position; the text goes to `logs/debug.log` while debug is on.

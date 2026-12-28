@@ -150,6 +150,8 @@ class EmbedBatchManager:
             self._skipped = deque([*deferred, *skipped])
 
             await self._run_group(group, current_texts, current_chars)
+            # The wait for the next request can take hours: it must not keep the texts and vectors of this batch in memory.
+            first = candidate = group = deferred = skipped = None
 
     def _limits(self) -> tuple[int, int, float]:
         from .genesis_embed_server_globals import current_settings, settings_lock
