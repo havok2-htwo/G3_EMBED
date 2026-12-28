@@ -7,12 +7,12 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import g3_debug
 from .genesis_embed_server_globals import (
     BACKEND_OPTIONS,
     DEFAULT_MODEL_ID,
     COMPILE_OPTIONS,
     EXECUTION_TARGET_OPTIONS,
-    LOG_FILE,
     LOGS_DIR,
     MAX_SEQ_LENGTH_LIMIT,
     MEDIA_LIMIT_SETTINGS,
@@ -250,9 +250,5 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def log_embedding(entry: Dict[str, Any]) -> None:
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        with LOG_FILE.open("a", encoding="utf-8") as file_obj:
-            file_obj.write(json.dumps(entry, ensure_ascii=True) + "\n")
-    except OSError as exc:
-        print(f"[G3_EMBED] Could not write embedding log: {exc}", file=sys.stderr)
+    """One request in logs/debug.log, only while debug is on. Counts, times and the sender, never the inputs."""
+    g3_debug.write("request", **entry)

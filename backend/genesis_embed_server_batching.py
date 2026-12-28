@@ -8,13 +8,27 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
-from .genesis_embed_server_globals import batch_history, batch_runtime_state, batch_state_lock
+from . import g3_debug
+from .genesis_embed_server_globals import batch_history, batch_runtime_state, batch_state_lock, without_end_time
 from .genesis_embed_server_runtime import EncodeResult, RuntimeKey, build_runtime_key
 
 
 # Queued requests one batch may skip (other model or settings, or too big for the room left) before it runs,
 # so a deep queue is not scanned to its end for every batch.
 MAX_DEFERRED_PER_BATCH = 64
+
+
+def prune_batch_history(max_age_s: float) -> None:
+    """Forget the batches that ended more than max_age_s ago (called by g3_debug.py while debug is off)."""
+    with batch_state_lock:
+        g3_debug.drop_ended(batch_history, lambda batch: batch["ended"], max_age_s)
+        if not batch_history:
+            # The latest batch is as old: its values go too, the totals stay.
+            batch_runtime_state.update({
+                "last_batch_completed_at": None,
+                "last_batch_duration_ms": None,
+                "last_batch_texts_per_second": None,
+            })
 
 
 @dataclass
@@ -87,7 +101,7 @@ class EmbedBatchManager:
     def snapshot(self) -> dict[str, Any]:
         with batch_state_lock:
             payload = dict(batch_runtime_state)
-            payload["recent_batches"] = list(batch_history)
+            payload["recent_batches"] = without_end_time(batch_history)
             payload["queue_size"] = self.queue_depth()
         return payload
 
@@ -199,7 +213,7 @@ class EmbedBatchManager:
             texts_per_second = combined.texts_per_second
         except Exception as exc:
             status = "error"
-            error = str(exc)
+            error = g3_debug.describe(exc)  # never the text: it may quote an input
             texts_per_second = None
             for request in group:
                 if not request.future.done():
@@ -230,4 +244,5 @@ class EmbedBatchManager:
                 "texts_per_second": texts_per_second,
                 "status": status,
                 "error": error,
+                "ended": time.monotonic(),
             })

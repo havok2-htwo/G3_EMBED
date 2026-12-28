@@ -300,7 +300,7 @@ HTTP 422
 }
 ```
 
-A 500 on a request with media returns only `"detail": "embedding failed"`, without internal error text.
+A 500 names only the type of the error, `"detail": "embedding failed (RuntimeError)"`, on a request with media only `"detail": "embedding failed"`. The error text could quote an input.
 
 #### Model selection
 
@@ -354,7 +354,7 @@ answered from memory. `?history=1` adds `history`.
   progress (wall clock, 0..1). `requests_per_s[w]`: requests started per second.
 - `clients.self` / `clients.others`: processing time of the requests of this caller / of everyone else in the window
   divided by its length (capped at 1.0). The caller is identified by the `X-G3-Client` header (up to 64 characters
-  `[A-Za-z0-9._:-]`), else a SHA-256 of its API key, else its IP.
+  `[A-Za-z0-9._:-]`), else a SHA-256 of its API key, else its IP; the meter keeps only a salted hash of that, new at every start.
 - `queued`: requests waiting for the batch worker. `gpus`: the cards this service uses, NVML utilisation of the whole
   card (all processes) sampled once per second; empty without NVML.
 - `history`: 15 minutes in 90 buckets of 10 s, oldest first, empty buckets as zeros; `others_busy` excludes the caller.
@@ -609,11 +609,19 @@ Deletes the selected model cache folder.
 
 ### `GET /api/admin/stats`
 
-Returns summary metrics, recent embedding history, and recent batches. History entries carry `input_tokens` (when counted) and `media` counts, never media data.
+Returns `summary`, `history` and `recent_batches`. The summary counts since the start: requests, successes, errors (`errors_by_type`: count per exception class), texts and average durations. `history` (newest first, at most 50) and `recent_batches` hold what ended in the last 5 minutes, while debug is on older entries too. Errors are type and code position, never the error text. History entries carry `input_tokens` (when counted) and `media` counts, never media data.
 
 ### `GET /api/admin/queue`
 
-Returns the dynamic batching worker snapshot.
+Returns the dynamic batching worker snapshot. `recent_batches` as in `GET /api/admin/stats`; the values of the last batch are `null` when it is older than 5 minutes.
+
+### `GET /api/admin/debug`
+
+The debug switch (shared G3 contract): `{"on": false, "until": null, "records": "sender (IP address), time, path, model, sizes, durations and errors"}`. `until` is Unix seconds; `null` with `on: true` means until it is switched off. `records` names what is recorded while it is on.
+
+### `PUT /api/admin/debug`
+
+`{"on": true, "hours": 1}` switches on (`hours`: `1`, `8`, `24` or `null` = until switched off; missing = 1; a new PUT starts the time again). `{"on": false}` switches off and deletes `logs/debug.log`. Returns the same as GET. 422 for anything else; 500 with the reason in `detail` when the state cannot be saved (debug stays as it was) or a recording cannot be deleted (debug is off).
 
 ### `POST /api/admin/compare`
 

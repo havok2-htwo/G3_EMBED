@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from statistics import mean
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -33,11 +32,13 @@ from .genesis_embed_server_globals import (
     QUANTIZATION_OPTIONS,
     TOO_LONG_POLICY_OPTIONS,
     batch_history,
+    batch_state_lock,
     current_settings,
     embedding_history,
     history_lock,
     request_counters,
     settings_lock,
+    without_end_time,
 )
 from .genesis_embed_server_hardware import get_system_snapshot, gpu_device_options
 from .genesis_embed_server_model_manager import delete_model_cache, list_model_statuses, queue_model_download
@@ -367,31 +368,34 @@ def create_admin_api(app: FastAPI) -> FastAPI:
     @app.get("/api/admin/stats")
     async def admin_stats(_: dict[str, str] = Depends(require_admin)):
         with history_lock:
-            history_items = list(embedding_history)
-            counters = dict(request_counters)
-        durations = [entry.get("total_duration_ms") for entry in history_items if entry.get("total_duration_ms") is not None]
-        encode_durations = [entry.get("encode_duration_ms") for entry in history_items if entry.get("encode_duration_ms") is not None]
-        text_counts = [entry.get("input_count") for entry in history_items if entry.get("input_count") is not None]
+            history_items = without_end_time(embedding_history)
+            counters = {**request_counters, "errors_by_type": dict(request_counters["errors_by_type"])}
+        with batch_state_lock:
+            batches = without_end_time(batch_history)
+        # Everything in the summary counts since the start: the history holds only the last 5 minutes.
+        successful = counters["requests"] - counters["errors"]
         return {
             "summary": {
-                "total_requests": len(history_items),
-                "successful_requests": sum(1 for entry in history_items if entry.get("success")),
-                "avg_total_duration_ms": round(mean(durations), 2) if durations else None,
-                "avg_encode_duration_ms": round(mean(encode_durations), 2) if encode_durations else None,
-                "total_texts": sum(int(value or 0) for value in text_counts),
+                "total_requests": counters["requests"],
+                "successful_requests": successful,
+                "avg_total_duration_ms": round(counters["total_ms"] / successful, 2) if successful else None,
+                "avg_encode_duration_ms": round(counters["encode_ms"] / successful, 2) if successful else None,
+                "total_texts": counters["texts"],
                 "requests_since_start": counters["requests"],
                 "errors_since_start": counters["errors"],
+                "errors_by_type": counters["errors_by_type"],
                 "started_at": counters["started_at"],
             },
             "history": history_items[:50],
-            "recent_batches": list(batch_history),
+            "recent_batches": batches,
         }
 
     @app.get("/api/admin/queue")
     async def admin_queue(request: Request, _: dict[str, str] = Depends(require_admin)):
         manager = getattr(request.app.state, "embed_batch_manager", None)
         if manager is None:
-            return {"worker_running": False, "recent_batches": list(batch_history)}
+            with batch_state_lock:
+                return {"worker_running": False, "recent_batches": without_end_time(batch_history)}
         return manager.snapshot()
 
     @app.get("/api/admin/perf")

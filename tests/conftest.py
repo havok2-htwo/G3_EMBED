@@ -19,6 +19,8 @@ for path in (PROJECT_ROOT, TESTS_DIR):
         sys.path.insert(0, str(path))
 
 # The auth store is created lazily (get_auth_store), so importing the backend never writes the real logs/.
+from backend import g3_debug  # noqa: E402
+from backend import genesis_embed_server as server  # noqa: E402
 from backend import genesis_embed_server_admin as admin_module  # noqa: E402
 from backend import genesis_embed_server_auth as auth  # noqa: E402
 from backend import genesis_embed_server_api as api  # noqa: E402
@@ -80,7 +82,9 @@ def isolated_state(monkeypatch, tmp_path):
     """Default settings, logs in tmp_path, no auth, empty history and model cache for every test."""
     monkeypatch.setattr(storage, "LOGS_DIR", tmp_path)
     monkeypatch.setattr(storage, "SETTINGS_FILE", tmp_path / "genesis_embed_settings.json")
-    monkeypatch.setattr(storage, "LOG_FILE", tmp_path / "embedding_log.jsonl")
+    # The lifespan of the real app deletes old request logs in LOGS_DIR and keeps debug.json there.
+    monkeypatch.setattr(server, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(g3_debug, "_mode", None)
     monkeypatch.setattr(presets, "PRESETS_FILE", tmp_path / "genesis_embed_presets.json")
     # A fresh auth store under tmp_path/logs, created only when a test uses it.
     monkeypatch.setattr(auth, "PROJECT_ROOT", tmp_path)

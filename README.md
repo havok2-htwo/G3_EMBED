@@ -162,6 +162,14 @@ Optional environment variables:
 - `HUGGINGFACE_TOKEN` or `HF_TOKEN`
 - `OPENBLAS_NUM_THREADS` (start scripts and Docker default to `4`; numpy/scipy's OpenBLAS otherwise starts one thread with a 32 MB buffer per core)
 
+## Privacy and Debug Recording
+
+Without debug (the default) nothing about single requests is written to disk: no request log and no access lines, on neither port. The dashboard's History and the list of recent batches hold metadata only (sender, route, model, sizes, times; never the inputs), stay in memory and go 5 minutes after their end; the sums since the start stay. The service log has starts, loads and errors, without inputs, IP addresses or error texts that could quote an input: errors appear as type and code position (`RuntimeError at modeling.py:123`).
+
+To look for a fault, switch on "Debug recording" on the Settings tab (or `PUT /api/admin/debug`) for 1 hour (default), 8 hours, 24 hours or until you switch it off. While it is on, every page of the dashboard says so, both lists keep older entries, and `logs/debug.log` records sender (IP address), time, path, model, sizes, durations and errors of each request. The inputs themselves are not recorded, but the full text of an unexpected error is, and that may quote one. Access lines appear for connections opened after the switch. The file rotates at 20 MB to `debug.log.1`. When debug ends or is switched off, both files and the older entries are deleted. The switch survives a restart (`logs/debug.json`); a missing, damaged or expired file means off.
+
+At a start with debug off the service also deletes the request log of older versions (`embedding_log.jsonl`). Settings, accounts, keys, certificates and other files are never touched.
+
 ## Public API Example
 
 ```json
@@ -186,8 +194,10 @@ Image, audio and video inputs are objects in the same list (see [Image, Audio an
 - `backend/genesis_embed_server_batching.py`: dynamic batching worker
 - `backend/genesis_embed_server_hardware.py`: CUDA, XPU, OpenVINO, NPU/iGPU detection
 - `backend/genesis_embed_server_model_manager.py`: Hugging Face cache status/download/delete
+- `backend/g3_debug.py`: debug switch, `logs/debug.log` and the 5-minute cleanup (shared, identical in all G3 services)
 - `backend/g3_tls.py`: optional HTTPS port, its certificate and `GET /v1/tls`
 - `frontend/src/App.tsx`: admin dashboard and Embedding Lab
+- `frontend/src/DebugPanel.tsx`: panel "Debug recording" and the notice while it is on (same file in G3_RERANK)
 - `frontend/src/TlsPanel.tsx`: panel "HTTPS access" (shared, identical in all four G3 services)
 - `tests/`: pytest suite (CPU only by default; see [Tests](#tests))
 
@@ -422,7 +432,7 @@ prints one hash per file.
 - `frontend/src/ServedModelsPanel.tsx` + `frontend/src/served-models.css`: the Models page core (download, delete,
   Loaded/Default, per-model overrides, apply bar) and the header helpers `servedStateBadge` / `servedModelsChip`;
   each repo maps its API into the component's types with a small adapter in repo code
-- backend `g3_gpu.py`, `g3_load.py`, `g3_tls.py`
+- backend `g3_debug.py`, `g3_gpu.py`, `g3_load.py`, `g3_tls.py`
 
 ## Tests
 

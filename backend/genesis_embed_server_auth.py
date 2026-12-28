@@ -503,6 +503,13 @@ class LoginRateLimiter:
         with self._lock:
             self._attempts.pop(key, None)
 
+    def prune(self) -> None:
+        """Forget the clients (IP addresses) whose attempts are all outside the window."""
+        now = time.monotonic()
+        with self._lock:
+            for key in [key for key, attempts in self._attempts.items() if not attempts or attempts[-1] <= now - self.window_seconds]:
+                del self._attempts[key]
+
     def reset(self) -> None:
         with self._lock:
             self._attempts.clear()

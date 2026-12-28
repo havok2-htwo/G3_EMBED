@@ -4,7 +4,9 @@ import asyncio
 import base64
 import dataclasses
 import json
+import sys
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Annotated, Any, Callable, List, Union
 
@@ -15,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from . import g3_debug
 from .genesis_embed_server_auth import authorize_api_request, get_auth_store
 from .genesis_embed_server_globals import (
     MAX_INPUTS_PER_REQUEST,
@@ -266,11 +269,24 @@ def _result_to_response(result: EncodeResult, *, batched: bool) -> dict[str, Any
 
 def _record_history(entry: dict[str, Any]) -> None:
     with history_lock:
-        embedding_history.appendleft(entry)
+        embedding_history.appendleft({**entry, "ended": time.monotonic()})
         request_counters["requests"] += 1
-        if not entry.get("success"):
+        request_counters["texts"] += int(entry.get("input_count") or 0)
+        if entry.get("success"):
+            request_counters["total_ms"] += float(entry.get("total_duration_ms") or 0.0)
+            request_counters["encode_ms"] += float(entry.get("encode_duration_ms") or 0.0)
+        else:
             request_counters["errors"] += 1
+            errors = request_counters["errors_by_type"]
+            error_type = str(entry.get("error_type") or "unknown")
+            errors[error_type] = errors.get(error_type, 0) + 1
     log_embedding(entry)
+
+
+def prune_history(max_age_s: float) -> None:
+    """Forget the requests that ended more than max_age_s ago (called by g3_debug.py while debug is off)."""
+    with history_lock:
+        g3_debug.drop_ended(embedding_history, lambda entry: entry["ended"], max_age_s)
 
 
 class _MediaSlots:
@@ -416,8 +432,8 @@ def _http_error(exc: Exception, *, has_media: bool) -> HTTPException:
                 "available_mb": exc.available_mb,
             },
         )
-    # Media paths: internal exception text could describe payload contents; keep it out of the response.
-    return HTTPException(status_code=500, detail="embedding failed" if has_media else f"embedding failed: {exc}")
+    # Internal exception text could quote an input, for a batched request also one of another client: only the class.
+    return HTTPException(status_code=500, detail="embedding failed" if has_media else f"embedding failed ({type(exc).__name__})")
 
 
 async def embed_texts_for_request(
@@ -461,13 +477,18 @@ async def embed_texts_for_request(
             "input_chars": _text_chars(items),
             "media": media_summary(inputs),
             "success": False,
-            "error": str(exc)[:500],
+            # Type and place, never the text: it may quote an input.
+            "error": g3_debug.describe(exc),
+            "error_type": type(exc).__name__,
             "batched": batched,
         }
         _record_history(entry)
         if isinstance(exc, (ModelNotLoadedError, ModelNotReadyError)):
             raise  # answered by model_error_handler
-        raise _http_error(exc, has_media=has_media) from exc
+        error = _http_error(exc, has_media=has_media)
+        if error.status_code == 500:
+            print(f"[G3_EMBED] {route} failed: {entry['error']}", file=sys.stderr, flush=True)
+        raise error from exc
 
     entry = {
         "timestamp": _now_iso(),

@@ -11,12 +11,18 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from . import g3_debug
 from .g3_load import install_load_meter
 from .g3_tls import add_tls_route, run_server
 from .genesis_embed_server_admin import create_admin_api
-from .genesis_embed_server_auth import authorize_api_request, get_auth_store
-from .genesis_embed_server_api import RequestBodyLimitMiddleware, create_api, request_validation_exception_handler
-from .genesis_embed_server_batching import EmbedBatchManager
+from .genesis_embed_server_auth import authorize_api_request, get_auth_store, login_rate_limiter, require_admin
+from .genesis_embed_server_api import (
+    RequestBodyLimitMiddleware,
+    create_api,
+    prune_history,
+    request_validation_exception_handler,
+)
+from .genesis_embed_server_batching import EmbedBatchManager, prune_batch_history
 from .genesis_embed_server_globals import LOGS_DIR, current_settings
 from .genesis_embed_server_runtime import apply_loaded_models, encode_texts
 from .genesis_embed_server_presets import FIRST_START_PRESET, load_settings_or_first_start_preset
@@ -76,13 +82,27 @@ async def shutdown_server(app: FastAPI) -> None:
     get_auth_store().flush()  # pending per-key usage counters
 
 
+def _start_debug_mode() -> None:
+    """The debug switch (g3_debug.py, off by default) and the 5-minute cleanup of everything about single requests."""
+    g3_debug.configure(
+        LOGS_DIR,
+        records="sender (IP address), time, path, model, sizes, durations and errors",
+        prune=[prune_history, prune_batch_history],
+        always=[login_rate_limiter.prune],
+        legacy_files=[LOGS_DIR / "embedding_log.jsonl"],
+    )
+    g3_debug.start()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await startup_server(app)
+    _start_debug_mode()
     try:
         yield
     finally:
         await shutdown_server(app)
+        g3_debug.stop()
 
 
 app = FastAPI(title="G3_EMBED API", version="1.0.0", lifespan=lifespan)
@@ -109,6 +129,8 @@ install_load_meter(
 )
 # GET /v1/tls (shared G3 TLS access, schema 1): the optional HTTPS port and its certificate. No key: public data only.
 add_tls_route(app)
+# GET/PUT /api/admin/debug (shared G3 debug switch): what is recorded, and for how long.
+g3_debug.add_debug_routes(app, authorize=require_admin)
 
 
 def _frontend_index_response() -> Union[HTMLResponse, FileResponse]:
@@ -270,5 +292,6 @@ if __name__ == "__main__":
     print("Open: http://127.0.0.1:8777/", file=sys.stderr)
     print("Admin: http://127.0.0.1:8777/admin", file=sys.stderr)
     print("API: POST http://127.0.0.1:8777/embed", file=sys.stderr)
-    # uvicorn.run, plus the HTTPS port when G3_TLS_ENABLED is set (off by default).
-    run_server(app, service="embed", host=DEFAULT_HOST, port=DEFAULT_PORT, tls_dir=LOGS_DIR / "tls")
+    # uvicorn.run, plus the HTTPS port when G3_TLS_ENABLED is set (off by default). No access lines (IP addresses) on
+    # either port; g3_debug.py adds them to logs/debug.log while debug is on.
+    run_server(app, service="embed", host=DEFAULT_HOST, port=DEFAULT_PORT, tls_dir=LOGS_DIR / "tls", access_log=False)

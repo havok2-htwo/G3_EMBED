@@ -5,7 +5,7 @@ import threading
 from datetime import datetime, timezone
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Iterable, List
 
 # Number CUDA devices like nvidia-smi / NVML (PCI bus order), so gpu_device "cuda:1" is the card nvidia-smi calls
 # GPU 1. CUDA's default order is "fastest first", which differs on mixed boxes (e.g. 3090 + 2070S). Must be set
@@ -15,7 +15,6 @@ os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOGS_DIR = PROJECT_ROOT / "logs"
 SETTINGS_FILE = LOGS_DIR / "genesis_embed_settings.json"
-LOG_FILE = LOGS_DIR / "embedding_log.jsonl"
 
 HISTORY_MAX_LEN = 200
 BATCH_HISTORY_MAX_LEN = 100
@@ -257,12 +256,18 @@ history_lock = threading.RLock()
 batch_state_lock = threading.RLock()
 
 current_settings: Dict[str, Any] = {}
+# Single requests and batches, newest first. "ended" (time.monotonic()) is for the cleanup: with debug off (g3_debug.py)
+# they go 5 minutes after their end.
 embedding_history = deque(maxlen=HISTORY_MAX_LEN)
 batch_history = deque(maxlen=BATCH_HISTORY_MAX_LEN)
-# Requests and failed requests since the process started (the history above keeps only the latest entries).
+# Sums since the process started, without any single request.
 request_counters: Dict[str, Any] = {
     "requests": 0,
     "errors": 0,
+    "errors_by_type": {},
+    "texts": 0,
+    "total_ms": 0.0,
+    "encode_ms": 0.0,
     "started_at": datetime.now(timezone.utc).isoformat(),
 }
 
@@ -280,6 +285,11 @@ batch_runtime_state: Dict[str, Any] = {
     "total_batches_processed": 0,
     "total_texts_processed": 0,
 }
+
+
+def without_end_time(entries: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """History entries as the admin routes show them. The caller holds the lock of the history."""
+    return [{key: value for key, value in entry.items() if key != "ended"} for entry in entries]
 
 
 def resolve_model_cache_path(cache_path: str) -> str:

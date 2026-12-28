@@ -40,6 +40,7 @@ import {
 import { AdminHeader, AuthFrame, TabBar, gpuChipText, useHashTab } from "./AdminChrome";
 import type { ChromeTab } from "./AdminChrome";
 import { ApiKeysPanel } from "./ApiKeysPanel";
+import { DebugBanner, DebugPanel, useDebugState } from "./DebugPanel";
 import { fmtDateTime, fmtDuration, fmtFixed, fmtMs, fmtNum, fmtRate } from "./format";
 import { PerfPanel, clearPerfHistory, gpuTitle, usePerfFeed, usePerfLatest } from "./PerfPanel";
 import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedModelsPanel";
@@ -516,6 +517,7 @@ export default function App() {
   useVisiblePolling(refreshKeys, activeTab === "api-keys" ? POLL_MS : KEYS_BACKGROUND_POLL_MS, isReady);
   useVisiblePolling(refreshModelsQuiet, MODEL_STATUS_POLL_MS, isReady && hasDownloadingModels);
   usePerfFeed((signal) => getPerf(signal), isReady);
+  const [debug, setDebug] = useDebugState(isReady, handleAuthError);
 
   useEffect(() => {
     if (isReady) void reloadPresets();
@@ -793,6 +795,7 @@ export default function App() {
   const serviceGpus = (perf?.gpus ?? []).filter((gpu) => gpu.used_by_service);
   const loadedModels = (runtime?.loaded_models ?? []) as LoadedModel[];
   const lastError = runtime?.last_runtime_error ?? null;
+  const errorTypes = Object.entries(stats?.summary.errors_by_type ?? {});
   const history = (stats?.history ?? []) as HistoryEntry[];
   const keyCount = apiKeys?.length ?? 0;
   const modelLabel = optionLabel(settingsOptions.models, defaultModel);
@@ -960,6 +963,8 @@ export default function App() {
           <dd>{idleTrimText(runtime?.idle_trim)}</dd>
           <dt>Last runtime error</dt>
           <dd className={lastError ? "text-danger" : undefined}>{lastError ?? "None"}</dd>
+          <dt>Failed requests by type</dt>
+          <dd>{errorTypes.length ? errorTypes.map(([type, count]) => `${type}: ${fmtNum(count)}`).join(", ") : "None"}<span className="hint"> since start</span></dd>
         </dl>
         <h3>Loaded models</h3>
         <div className="table-wrap">
@@ -1232,6 +1237,8 @@ export default function App() {
           </div>
         </div>
       </form>
+
+      <DebugPanel debug={debug} onChange={setDebug} onAuthError={handleAuthError} />
     </>
   );
 
@@ -1268,7 +1275,7 @@ export default function App() {
     <section className="panel" aria-labelledby="history-title">
       <div className="panel-head">
         <h2 id="history-title">Latest requests</h2>
-        <p className="hint">The last {fmtNum(history.length)} embedding requests (API, playground). Payloads are never stored, only counts.</p>
+        <p className="hint">The embedding requests (API, playground) of the last 5 minutes, at most 50. While debug recording is on (Settings), older ones stay too. Payloads are never stored, only counts.</p>
       </div>
       <PanelError message={panelErrors.stats} onRetry={() => void refreshCore()} />
       <div className="table-wrap">
@@ -1278,7 +1285,7 @@ export default function App() {
           </thead>
           <tbody>
             {stats === null ? <tr><td colSpan={9} className="empty"><span className="spinner" /> Loading…</td></tr> : null}
-            {stats !== null && history.length === 0 ? <tr><td colSpan={9} className="empty">No requests yet. Run a comparison in Playground or call the API.</td></tr> : null}
+            {stats !== null && history.length === 0 ? <tr><td colSpan={9} className="empty">No requests. Shows the last 5 minutes. Run a comparison in Playground or call the API.</td></tr> : null}
             {history.slice(0, 50).map((entry, index) => (
               <tr key={`${entry.timestamp ?? "row"}-${index}`}>
                 <td className="nowrap">{fmtDateTime(entry.timestamp, true)}</td>
@@ -1394,6 +1401,7 @@ export default function App() {
           onLogout={() => void handleLogout()}
         />
         <TabBar tabs={chromeTabs} active={activeTab} onSelect={selectTab} />
+        <DebugBanner debug={debug} />
 
         <main role="tabpanel" id={`panel-${activeTab}`} aria-labelledby={`tab-${activeTab}`} className="tab-panel">
           {content[activeTab]}

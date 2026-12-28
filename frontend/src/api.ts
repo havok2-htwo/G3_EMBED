@@ -163,6 +163,7 @@ export type StatsResponse = {
     total_texts: number;
     requests_since_start?: number;
     errors_since_start?: number;
+    errors_by_type?: Record<string, number>;
     started_at?: string | null;
   };
   history: Array<Record<string, unknown>>;
@@ -437,6 +438,18 @@ export async function getStats(signal?: AbortSignal) {
 
 export async function getQueue(signal?: AbortSignal) {
   return requestJson<QueueResponse>("/api/admin/queue", { method: "GET", signal });
+}
+
+/** The debug switch of backend/g3_debug.py. until: Unix seconds; null while on: until it is switched off. */
+export type DebugState = { on: boolean; until: number | null; records: string };
+
+export async function getDebug(signal?: AbortSignal) {
+  return requestJson<DebugState>("/api/admin/debug", { method: "GET", signal });
+}
+
+/** hours: 1, 8, 24 or null (until it is switched off). Switching off deletes the recordings. */
+export async function switchDebug(body: { on: boolean; hours?: number | null }) {
+  return requestJson<DebugState>("/api/admin/debug", { method: "PUT", body: JSON.stringify(body) });
 }
 
 export async function compareTexts(model: string, textA: string, textB: string) {

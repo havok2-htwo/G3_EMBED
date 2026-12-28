@@ -7,6 +7,9 @@ logs/*.json
 logs/*.jsonl
 logs/service.log
 logs/service.err.log
+# Debug recording (g3_debug.py)
+logs/debug.log
+logs/debug.log.1
 # Certificate and private key of the optional HTTPS port
 logs/tls/
 *.key
