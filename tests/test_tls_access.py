@@ -15,6 +15,7 @@ PORTS = "/api/admin/ports"
 @pytest.fixture
 def admin(monkeypatch) -> TestClient:
     monkeypatch.setattr(g3_tls, "_http", ("0.0.0.0", server.DEFAULT_PORT))
+    monkeypatch.setattr(g3_tls, "_two_ports", None)  # another test may have run the service in this process
     store, username = auth.get_auth_store(), auth.DEFAULT_ADMIN_USERNAME
     store._payload["users"][username]["must_change_password"] = False
     return TestClient(server.app, cookies={auth.SESSION_COOKIE_NAME: store.create_session(username)})
