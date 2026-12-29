@@ -371,7 +371,7 @@ HTTPS access of this service (shared G3 module, schema 1). Needs no API key, hol
  "created": "2026-12-28T00:00:00Z"}
 ```
 
-- `port`: HTTPS port on the same host, with the same routes and API keys. `cert_sha256`: SHA-256 of the server
+- `port`: HTTPS port on the same host, with the same routes and API keys. An admin can change it while the service runs. `cert_sha256`: SHA-256 of the server
   certificate (DER). `ca_pem`: the CA to trust for this service only, exactly one certificate of at most 16 KiB.
   `ca_sha256`: SHA-256 of that CA (DER); this is what a client remembers per address. Compute it from `ca_pem` yourself.
   `names`: IPs and host names in the certificate, without prefix. `not_after`: ISO 8601 in UTC.
@@ -622,6 +622,23 @@ The debug switch (shared G3 contract): `{"on": false, "until": null, "records": 
 ### `PUT /api/admin/debug`
 
 `{"on": true, "hours": 1}` switches on (`hours`: `1`, `8`, `24` or `null` = until switched off; missing = 1; a new PUT starts the time again). `{"on": false}` switches off and deletes `logs/debug.log`. Returns the same as GET. 422 for anything else; 500 with the reason in `detail` when the state cannot be saved (debug stays as it was) or a recording cannot be deleted (debug is off).
+
+### `GET /api/admin/ports`
+
+The ports of this service (shared G3 contract, schema 1), `Cache-Control: no-store`:
+
+```json
+{"schema": 1, "http": {"host": "0.0.0.0", "port": 8777},
+ "https": {"enabled": true, "port": 18800, "saved_port": 18800, "default_port": 18777, "error": null}}
+```
+
+`enabled` and `error` are those of `GET /v1/tls`: only with `enabled: true` can the HTTPS port be used. `port` is the port in use or, with an error, the one being tried. `saved_port` is the one saved by `PUT`, else `null`; `default_port` applies without it (`G3_TLS_PORT` or HTTP port + 10000). All three are `null` while HTTPS is switched off or its settings are wrong.
+
+### `PUT /api/admin/ports`
+
+`{"https_port": 18800}` changes the HTTPS port while the service runs, `{"https_port": null}` goes back to the default. Returns the same as GET once the new port answers and is saved. The old port then takes no new connections; requests that are running there are completed, also this one if it came over the old port. The same port again changes nothing (200). Certificate and CA stay the same. Allowed are whole numbers from 1024 to 65535 except the HTTP port, 9090 and 9091.
+
+Errors leave everything as it was: `{"code": "...", "detail": "<sentence>"}` with 400 `invalid_port`, 409 `port_in_use`, 409 `https_off` (HTTPS is switched off or did not start) or 500 `not_saved`. The HTTP port cannot be changed here.
 
 ### `POST /api/admin/compare`
 

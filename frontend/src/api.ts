@@ -1,4 +1,5 @@
 import type { PerfSnapshot } from "./PerfPanel";
+import type { PortsRequest, PortsState } from "./PortsPanel";
 
 export type AdminOption = {
   label: string;
@@ -451,6 +452,10 @@ export async function getDebug(signal?: AbortSignal) {
 export async function switchDebug(body: { on: boolean; hours?: number | null }) {
   return requestJson<DebugState>("/api/admin/debug", { method: "PUT", body: JSON.stringify(body) });
 }
+
+/** The addresses and ports of backend/g3_tls.py: PUT with a body, else GET. */
+export const portsRequest: PortsRequest = (body, signal) =>
+  requestJson<PortsState>("/api/admin/ports", { method: body ? "PUT" : "GET", body: body && JSON.stringify(body), signal });
 
 export async function compareTexts(model: string, textA: string, textB: string) {
   return requestJson<CompareResponse>("/api/admin/compare", {

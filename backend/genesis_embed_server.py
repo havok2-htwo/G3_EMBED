@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from . import g3_debug
 from .g3_load import install_load_meter
-from .g3_tls import add_tls_route, run_server
+from .g3_tls import add_ports_routes, add_tls_route, run_server
 from .genesis_embed_server_admin import create_admin_api
 from .genesis_embed_server_auth import authorize_api_request, get_auth_store, login_rate_limiter, require_admin
 from .genesis_embed_server_api import (
@@ -129,6 +129,8 @@ install_load_meter(
 )
 # GET /v1/tls (shared G3 TLS access, schema 1): the optional HTTPS port and its certificate. No key: public data only.
 add_tls_route(app)
+# GET/PUT /api/admin/ports (same module): the HTTP and HTTPS port, and changing the latter while the service runs.
+add_ports_routes(app, authorize=require_admin)
 # GET/PUT /api/admin/debug (shared G3 debug switch): what is recorded, and for how long.
 g3_debug.add_debug_routes(app, authorize=require_admin)
 

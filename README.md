@@ -113,7 +113,7 @@ docker compose up -d --build
 
 The image uses the same PyTorch build as the native install (torch 2.11.0 + torchvision 0.26.0, CUDA 12.8 wheels; the host driver comes from the NVIDIA Container Toolkit), so the first start applies the `24GB VRAM` preset and runs EmbeddingGemma 2 in bf16 with CUDA graphs on the GPU. OpenVINO stays installed for the CPU/Intel targets. `docker-compose.yml` reserves the NVIDIA GPU like the other G3 services, publishes port `8777`, keeps models in the `embed_models` volume (`/app/models`) and settings, keys and logs in `embed_logs` (`/app/logs`), and checks `/health` (start period 300 s for load, warmup and graph capture). The image ships no models; download them from the dashboard (Models).
 
-HTTPS in Docker: put `G3_TLS_ENABLED=1` and `G3_TLS_NAMES=<IP or name of the Docker host>` into `.env` and publish the port with the commented `18777:18777` line in `docker-compose.yml` (same number inside and outside, `GET /v1/tls` reports the inner one). The certificate lives in the `embed_logs` volume and survives a new container; see [HTTPS Access](#https-access-optional).
+HTTPS in Docker: put `G3_TLS_ENABLED=1` and `G3_TLS_NAMES=<IP or name of the Docker host>` into `.env` and publish the port with the commented `18777:18777` line in `docker-compose.yml` (same number inside and outside, `GET /v1/tls` reports the inner one). Before you change the HTTPS port in the dashboard, publish the new one here as well; until then nobody outside the container reaches it (the same goes for a firewall). The certificate lives in the `embed_logs` volume and survives a new container; see [HTTPS Access](#https-access-optional).
 
 CPU-only host: remove the `deploy:` block from `docker-compose.yml` and build with the CPU wheels (much smaller image):
 
@@ -128,7 +128,7 @@ Off by default. With `G3_TLS_ENABLED=1` the server also listens on `https://<hos
 | Variable | Meaning |
 | --- | --- |
 | `G3_TLS_ENABLED` | `1` switches the HTTPS port on |
-| `G3_TLS_PORT` | HTTPS port (default `18777`, HTTP port + 10000) |
+| `G3_TLS_PORT` | HTTPS port (default `18777`, HTTP port + 10000); a port changed in the dashboard goes first |
 | `G3_TLS_HOST` | listen address (default as for HTTP, `0.0.0.0`) |
 | `G3_TLS_NAMES` | IPs and host names clients use, comma-separated, for a new certificate, e.g. `192.0.2.10,embed.example`. Default: this machine's host name and primary IP. Set it when the machine has several networks and always in Docker. Anything that is neither an IP nor a host name is an error |
 | `G3_TLS_DIR` | directory of the generated files (default `logs/tls`), writable for the service; in Docker on a volume, else the log warns |
@@ -139,6 +139,8 @@ These are environment variables of the server process: set them in the shell bef
 - The first start creates a CA of its own and a server certificate for 5 years (`server.key`, `server.pem`, `ca.pem`). The CA's key is never written, so nobody can issue further certificates with it. Back up `logs/tls` like a password.
 - Later starts use the same files. They are never replaced or renewed on their own, also not when a file is missing or damaged (HTTPS stays off then), because clients remember the CA. For a new certificate (other names, new term) stop the server, delete the directory, start again, and make the clients trust the new one.
 - The end date is checked at the start and once a day: from 60 days before the end the log warns once a day. After the end `GET /v1/tls` shows `enabled: false` with `certificate_expired`. The port stays open, so clients report the expired certificate themselves, and a wrong clock on this machine cuts nobody off.
+- The admin dashboard shows IP, port and URL of both ports to copy under **Dashboard**, card **Addresses**.
+- The HTTPS port can be changed under **Settings**, panel **Ports** (`PUT /api/admin/ports`), without a restart and without loading models: the new port opens, the choice is saved in `logs/tls-port.json` (next to `G3_TLS_DIR`, as `<directory>-port.json`), then the old port closes. Requests that are running there, streams too, are completed. If the new port is in use or the file cannot be written, everything stays as it was. The certificate stays the same; programs need the new port, and Genesis3 may ask about the fingerprint again. "Reset to default" deletes the file. A damaged file is reported in the log and ignored. The HTTP port is only shown. Versions before this one ignore the file and use `G3_TLS_PORT` again.
 - To renew certificates without asking clients again, use an own certificate and keep its CA key outside the service.
 - The admin dashboard shows the state under **API keys**, panel **HTTPS access**: port, SHA-256 of the CA (in groups of four; copying gives the plain 64 digits, as Genesis3 expects them), names, creation and end date, and what to do when HTTPS does not run.
 - Clients get port, fingerprints and CA from `GET /v1/tls` (see `API_DOCUMENTATION.md`). The log line `[G3_TLS] HTTPS on ...` shows the CA's SHA-256 too: compare it once, the answer over plain HTTP could be forged on the way.
@@ -197,9 +199,10 @@ Image, audio and video inputs are objects in the same list (see [Image, Audio an
 - `backend/genesis_embed_server_hardware.py`: CUDA, XPU, OpenVINO, NPU/iGPU detection
 - `backend/genesis_embed_server_model_manager.py`: Hugging Face cache status/download/delete
 - `backend/g3_debug.py`: debug switch, `logs/debug.log` and the 5-minute cleanup (shared, identical in all G3 services)
-- `backend/g3_tls.py`: optional HTTPS port, its certificate and `GET /v1/tls`
+- `backend/g3_tls.py`: optional HTTPS port, its certificate, `GET /v1/tls` and `GET`/`PUT /api/admin/ports` (shared, identical in all G3 services)
 - `frontend/src/App.tsx`: admin dashboard and Embedding Lab
 - `frontend/src/DebugPanel.tsx`: panel "Debug recording" and the notice while it is on (same file in G3_RERANK)
+- `frontend/src/PortsPanel.tsx`: card "Addresses" and panel "Ports" (shared, identical in all four G3 services)
 - `frontend/src/TlsPanel.tsx`: panel "HTTPS access" (shared, identical in all four G3 services)
 - `tests/`: pytest suite (CPU only by default; see [Tests](#tests))
 
@@ -430,11 +433,12 @@ Never edit them in one repo only: change all four copies identically and check t
 prints one hash per file.
 
 - `frontend/src/g3-base.css`, `frontend/src/perf.css`: tokens, base look, performance graph styles
-- `frontend/src/PerfPanel.tsx`, `frontend/src/ApiKeysPanel.tsx`, `frontend/src/Toasts.tsx`, `frontend/src/usePolling.ts`
+- `frontend/src/PerfPanel.tsx`, `frontend/src/ApiKeysPanel.tsx`, `frontend/src/TlsPanel.tsx`, `frontend/src/PortsPanel.tsx`,
+  `frontend/src/Toasts.tsx`, `frontend/src/usePolling.ts`
 - `frontend/src/ServedModelsPanel.tsx` + `frontend/src/served-models.css`: the Models page core (download, delete,
   Loaded/Default, per-model overrides, apply bar) and the header helpers `servedStateBadge` / `servedModelsChip`;
   each repo maps its API into the component's types with a small adapter in repo code
-- backend `g3_debug.py`, `g3_gpu.py`, `g3_load.py`, `g3_tls.py`
+- backend `g3_debug.py`, `g3_gpu.py`, `g3_load.py`, `g3_tls.py` with `tests/test_g3_debug.py` and `tests/test_g3_tls.py`
 
 ## Tests
 

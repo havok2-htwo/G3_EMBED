@@ -32,6 +32,7 @@ import {
   listPresets,
   login,
   logout,
+  portsRequest,
   runBenchmark,
   savePreset,
   saveSettings,
@@ -43,6 +44,7 @@ import { ApiKeysPanel } from "./ApiKeysPanel";
 import { DebugBanner, DebugPanel, useDebugState } from "./DebugPanel";
 import { fmtDateTime, fmtDuration, fmtFixed, fmtMs, fmtNum, fmtRate } from "./format";
 import { PerfPanel, clearPerfHistory, gpuTitle, usePerfFeed, usePerfLatest } from "./PerfPanel";
+import { AddressesCard, PortsPanel } from "./PortsPanel";
 import { ServedModelsPanel, servedModelsChip, servedStateBadge } from "./ServedModelsPanel";
 import type { ServedEntry } from "./ServedModelsPanel";
 import { catalogFromApi, embedFields, makeDeviceLabel, savedFromSettings, statesFromRuntime } from "./servedModels";
@@ -924,6 +926,8 @@ export default function App() {
       </div>
       <PanelError message={panelErrors.stats} onRetry={() => void refreshCore()} />
 
+      <AddressesCard request={portsRequest} onAuthError={handleAuthError} />
+
       <PerfPanel />
 
       <section className="panel" aria-labelledby="queue-title">
@@ -1238,6 +1242,7 @@ export default function App() {
         </div>
       </form>
 
+      <PortsPanel request={portsRequest} onAuthError={handleAuthError} />
       <DebugPanel debug={debug} onChange={setDebug} onAuthError={handleAuthError} />
     </>
   );

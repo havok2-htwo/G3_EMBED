@@ -26,6 +26,7 @@ services:
     ports:
       - "8777:8777"
       # Optional HTTPS port: G3_TLS_ENABLED=1 and G3_TLS_NAMES=<IP or name of this host> in .env (README, HTTPS Access)
+      # Another HTTPS port chosen in the dashboard (Settings, Ports) has to be published here too.
       # - "18777:18777"
     env_file:
       - path: .env
