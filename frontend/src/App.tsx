@@ -1242,6 +1242,7 @@ export default function App() {
         </div>
       </form>
 
+      <TlsPanel />
       <PortsPanel request={portsRequest} onAuthError={handleAuthError} />
       <DebugPanel debug={debug} onChange={setDebug} onAuthError={handleAuthError} />
     </>
@@ -1412,7 +1413,6 @@ export default function App() {
           {content[activeTab]}
           <div className="tab-stack" hidden={activeTab !== "models"}>{models}</div>
           <div className="tab-stack" hidden={activeTab !== "api-keys"}>{apiKeysTab}</div>
-          {activeTab === "api-keys" ? <TlsPanel /> : null}
         </main>
       </div>
     </>

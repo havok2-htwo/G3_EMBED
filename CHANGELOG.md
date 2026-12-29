@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Admin UI: the panel "HTTPS access" moved from the API keys tab to the Settings tab, right above "Ports", the same place as in the other G3 services.
 - Dashboard: the new card "Addresses" shows IP, port and URL of the HTTPS and the HTTP port and the fingerprint of the CA, with copy buttons, to enter the service in other programs.
 - Settings: the new panel "Ports" changes the HTTPS port while the service runs (`GET`/`PUT /api/admin/ports`), without a restart and without loading models. The new port opens first and the choice is saved in `logs/tls-port.json`, then the old port closes; requests that are running there, streams too, are completed. If a step fails, everything stays as it was. It goes before `G3_TLS_PORT`; "Reset to default" removes it. Certificate and CA do not change, `GET /v1/tls` reports the new port. The HTTP port is only shown. A page that was opened over the old HTTPS port links to the new address.
 - Windows: HTTPS no longer takes a port that another program holds on 127.0.0.1 only (`port_unavailable`, or 409 `port_in_use` when changing it). Programs on the same machine would have reached the other one.
